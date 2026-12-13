@@ -191,7 +191,6 @@ class FileReplaceService {
   }
 
   Future<bool> loadFileInfo([String fileListName = 'FileList.xml']) async {
-    FileUtils.clearPathCache();
     return serialize(fileListName, false);
   }
 
@@ -205,17 +204,17 @@ class FileReplaceService {
 
   /// Corresponds to IsLocalFileExists
   Future<bool> _isLocalFileExists(FileInfoData pFileInfo) async {
-    String? strDest = await FileUtils.resolveExistingPath(
+    String strDest = p.join(
         await PlayerPathService.getLocalPath(pFileInfo.nContentType),
         pFileInfo.strDestFile);
-    if (strDest != null) {
+    if (await File(strDest).exists()) {
       pFileInfo.fileStatus = FileItemStatus.normal;
       return true;
     } else {
-      strDest = await FileUtils.resolveExistingPath(
+      strDest = p.join(
           await PlayerPathService.getLocalPath(pFileInfo.nContentType, true),
           pFileInfo.strDestFile);
-      if (strDest != null) {
+      if (await File(strDest).exists()) {
         pFileInfo.fileStatus = FileItemStatus.temporary;
         return true;
       }

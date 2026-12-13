@@ -11,6 +11,7 @@ import 'package:dcm/backend/xml_settings/xml_multi_image_setting.dart';
 import 'package:dcm/widgets/slideshow_transition.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as path;
+import 'package:transparent_image/transparent_image.dart';
 
 class Slideshow extends StatefulWidget {
   final String imageFile;
@@ -249,25 +250,45 @@ class _SlideshowState extends State<Slideshow>
         _effect != SlideshowEffect.none;
 
     return ClipRRect(
-      borderRadius: BorderRadius.zero,
-      child: SizedBox(
-        width: widget.rect.width,
-        height: widget.rect.height,
-        child: showTransition
-            ? SlideshowTransition(
-                oldImagePath: imageUrls[_previousIndex!],
-                newImagePath: imageUrls[_currentIndex],
-                effect: _effect,
-                animation: _transitionController,
-                fit: fit,
-              )
-            : Image.file(
-                File(imageUrls[_currentIndex]),
-                fit: fit,
+        borderRadius: BorderRadius.zero,
+        child: imageUrls.length > 1
+            ? SizedBox(
                 width: widget.rect.width,
                 height: widget.rect.height,
-                gaplessPlayback: true,
-                errorBuilder: (context, error, stackTrace) {
+                child: showTransition
+                    ? SlideshowTransition(
+                        oldImagePath: imageUrls[_previousIndex!],
+                        newImagePath: imageUrls[_currentIndex],
+                        effect: _effect,
+                        animation: _transitionController,
+                        fit: fit,
+                      )
+                    : Image.file(
+                        File(imageUrls[_currentIndex]),
+                        fit: fit,
+                        width: widget.rect.width,
+                        height: widget.rect.height,
+                        gaplessPlayback: true,
+                        errorBuilder: (context, error, stackTrace) {
+                          logE(
+                              '''Slideshow - show image file: "${imageUrls[_currentIndex]}" failed, error: $error, stackTrace: $stackTrace.''');
+                          return Container(
+                            color: _slideShowData != null
+                                ? Utils.fromRGB(_slideShowData!.crBGColor)
+                                : Colors.black,
+                          );
+                        },
+                      ),
+              )
+            : FadeInImage(
+                placeholder: Image.memory(kTransparentImage).image,
+                image: FileImage(File(imageUrls[_currentIndex])),
+                fit: (_slideShowData != null && _slideShowData!.bAspectRatio)
+                    ? BoxFit.contain
+                    : BoxFit.fill,
+                width: widget.rect.width,
+                height: widget.rect.height,
+                imageErrorBuilder: (context, error, stackTrace) {
                   logE(
                       '''Slideshow - show image file: "${imageUrls[_currentIndex]}" failed, error: $error, stackTrace: $stackTrace.''');
                   return Container(
@@ -276,8 +297,6 @@ class _SlideshowState extends State<Slideshow>
                         : Colors.black,
                   );
                 },
-              ),
-      ),
-    );
+              ));
   }
 }

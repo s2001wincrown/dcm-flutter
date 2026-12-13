@@ -50,29 +50,33 @@ class PreloadedContent {
   });
 
   Future<void> release() async {
-    if (player != null) {
-      await player!.dispose();
-    }
     _isReadyToPlay = false;
+    await PlayerZoneImpl.disposePlayerSafe(player, filePath);
   }
 
   Future<void> stop() async {
-    if (player != null) {
-      await player!.stop();
-      await player!.open(Media(LibraryHelper.normalizeMediaSource(filePath)),
-          play: false);
-      _isReadyToPlay = true;
-    }
+    final p = player;
+    if (!PlayerZoneImpl.isPlayerUsable(p)) return;
+    // 预加载的 Player 必须保留已解码的媒体，这里只暂停并回到起点。
+    // 注意：绝不能再 open()，否则等于重新从磁盘加载，预加载就失去意义。
+    try {
+      await p!.pause();
+      // pause 与 seek 之间可能被 release() 销毁，不能继续操作旧实例。
+      if (!PlayerZoneImpl.isPlayerUsable(p)) return;
+      await p.seek(Duration.zero);
+    } catch (_) {}
+    if (PlayerZoneImpl.isPlayerUsable(p)) _isReadyToPlay = true;
   }
 
   Future<void> ready() async {
-    if (player != null) {
-      if (!_isReadyToPlay) {
-        await player!.open(Media(LibraryHelper.normalizeMediaSource(filePath)),
-            play: false);
-        _isReadyToPlay = true;
-      }
-    }
+    final p = player;
+    if (_isReadyToPlay || !PlayerZoneImpl.isPlayerUsable(p)) return;
+    // 重新加载同样必须走全局串行队列：open 与其他 Player 的
+    // open/纹理创建并发会在显卡驱动层互相等待（见 openMediaQueued 注释）。
+    await PlayerZoneImpl.openMediaQueued(
+        p!, Media(LibraryHelper.normalizeMediaSource(filePath)),
+        play: false, tag: filePath);
+    if (PlayerZoneImpl.isPlayerUsable(p)) _isReadyToPlay = true;
   }
 
   double getActualDuration() => player!.state.duration.inMilliseconds / 1000.0;
@@ -132,7 +136,9 @@ class _ZoneVideoState extends State<_ZoneVideo> {
 
   void _schedulePlayback() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && widget.shouldPlay) {
+      if (mounted &&
+          widget.shouldPlay &&
+          PlayerZoneImpl.isPlayerUsable(widget.player)) {
         unawaited(_observePlayerOperation(
             'play', widget.filePath, widget.player.play()));
       }
@@ -168,8 +174,11 @@ class PlayerZoneImpl {
   bool _bContentFinished = false;
   bool _bWriteLog = true;
 
-  late DateTime _dwStartTime;
-  late DateTime _dtStartPlay;
+  // 与 PlayerScreenProvider 的同名字段同理：内容列表播放器的内部 Zone
+  // 可能在 setStartTime/initZone 之前就被轮询链读到，late 会抛
+  // LateInitializationError 使 _onTimer 播放循环死循环，故给安全默认值。
+  DateTime _dwStartTime = DateTime.now();
+  DateTime _dtStartPlay = DateTime.now();
 
   bool _bIsRendering = false;
   int _initGeneration = 0;
@@ -223,7 +232,8 @@ class PlayerZoneImpl {
 
   Future<void> _stopPlayers() async {
     try {
-      await _player?.stop();
+      final player = _player;
+      if (isPlayerUsable(player)) await player!.stop();
       _contentListPlayer?.stop();
       await _preloadedContent?.stop();
     } catch (e, stackTrace) {
@@ -240,11 +250,8 @@ class PlayerZoneImpl {
     _contentListPlayer = null;
     _bIsPlaying = false;
 
-    try {
-      await player?.dispose();
-    } catch (e, stackTrace) {
-      logE('PlayerZoneImpl - player dispose error: $e', e, stackTrace);
-    }
+    // disposePlayerSafe 内部已处理超时与异常。
+    await disposePlayerSafe(player, 'zone $_zoneId');
     try {
       await contentListPlayer?.release();
     } catch (e, stackTrace) {
@@ -282,18 +289,35 @@ class PlayerZoneImpl {
     _bIsPlaying = false;
     await _stopFuture;
     if (generation != _initGeneration) return;
-    //Preloaded Content not need release
-    if (_playCached) {
-      await _stopPlayers();
-    } else {
-      //not preload content and need reset
-      if (_bNeedReset) {
-        await _disposePlayers();
-      } else {
+    // ---- 同一视频文件：不要 stop ----
+    // media_kit 的 Player.stop() 会卸载当前媒体（duration 归零），
+    // 之后只能重新 open() 读盘。这里提前识别同一文件，跳过 stop，
+    // 后面直接 seek(0)+play，完全不产生重新加载。
+    final strCompanyPre = ScheduleList().getCurrCompany();
+    final pZoneDataPre = getZoneData();
+    final bSameVideoFile = pZoneDataPre != null &&
+        pZoneDataPre.nZoneType == cVIDEOTYPE &&
+        _preloadedContent == null &&
+        _player != null &&
+        _player!.state.duration > Duration.zero &&
+        Utils.getFilePath(pZoneDataPre.strZoneFile, pZoneDataPre.nZoneType,
+                _nPType, strCompanyPre) ==
+            _strZoneFile;
+
+    if (!bSameVideoFile) {
+      //Preloaded Content not need release
+      if (_playCached) {
         await _stopPlayers();
+      } else {
+        //not preload content and need reset
+        if (_bNeedReset) {
+          await _disposePlayers();
+        } else {
+          await _stopPlayers();
+        }
       }
+      if (generation != _initGeneration) return;
     }
-    if (generation != _initGeneration) return;
 
     _rtCurrDuration = 0.00;
     _rtAct = 0;
@@ -340,6 +364,31 @@ class PlayerZoneImpl {
           case cIMAGETYPE:
             break;
           case cVIDEOTYPE:
+            if (bSameVideoFile) {
+              // 同一文件：不 open，只把播放器回到起点
+              final player = _player;
+              if (!isPlayerUsable(player)) {
+                canRenderZone = false;
+                break;
+              }
+              try {
+                await player!.seek(Duration.zero);
+                if (generation != _initGeneration) return;
+                if (!isPlayerUsable(player)) {
+                  canRenderZone = false;
+                  break;
+                }
+                if (_nVideoStatus != 1) {
+                  await player.play();
+                }
+                if (generation != _initGeneration) return;
+                _rtAct = player.state.duration.inMilliseconds / 1000.0;
+              } catch (e, stackTrace) {
+                logE('PlayerZoneImpl - same-video replay failed: $e', e,
+                    stackTrace);
+              }
+              break;
+            }
             if (mapPreloadedContents != null &&
                 mapPreloadedContents.containsKey(_strZoneFile)) {
               _playCached = true;
@@ -347,9 +396,23 @@ class PlayerZoneImpl {
               _rtAct = _preloadedContent!.getActualDuration();
             } else {
               if (_player != null) {
-                unawaited(_player!.open(
-                    Media(LibraryHelper.normalizeMediaSource(_strZoneFile)),
-                    play: false));
+                // 复用旧 Player 时必须等待 open 完成并带上播放标志：
+                // fire-and-forget 的 open(play:false) 会在加载完成后把播放器
+                // 置为暂停，导致 _ZoneVideo 启动时的唯一一次 play() 被覆盖丢失，
+                // 画面停在首帧，直到外部事件（如鼠标点击）才恢复。
+                try {
+                  await openMediaQueued(
+                      _player!,
+                      Media(LibraryHelper.normalizeMediaSource(_strZoneFile)),
+                      play: _nVideoStatus != 1,
+                      tag: _strZoneFile);
+                } catch (e, stackTrace) {
+                  logE(
+                      'PlayerZoneImpl - open media failed for "$_strZoneFile": $e',
+                      e,
+                      stackTrace);
+                  canRenderZone = false;
+                }
                 _rtAct = _player!.state.duration.inMilliseconds / 1000.0;
               } else {
                 await _initVideoPlayer(pZoneData, null);
@@ -377,9 +440,21 @@ class PlayerZoneImpl {
           case cWEBCAMTYPE:
           case cSTREAMINGTYPE:
             if (_player != null) {
-              unawaited(_player!.open(
-                  Media(LibraryHelper.normalizeMediaSource(_strZoneFile)),
-                  play: false));
+              // 直播流同理：等待 open 完成并带上播放标志，
+              // 避免唯一的 play() 时机被加载完成后的暂停覆盖。
+              try {
+                await openMediaQueued(
+                    _player!,
+                    Media(LibraryHelper.normalizeMediaSource(_strZoneFile)),
+                    play: _nVideoStatus != 1,
+                    tag: _strZoneFile);
+              } catch (e, stackTrace) {
+                logE(
+                    'PlayerZoneImpl - open media failed for "$_strZoneFile": $e',
+                    e,
+                    stackTrace);
+                canRenderZone = false;
+              }
               _rtAct = _player!.state.duration.inMilliseconds / 1000.0;
             } else {
               await _initVideoPlayer(pZoneData, null);
@@ -871,7 +946,10 @@ class PlayerZoneImpl {
           case cSITEPLAYLIST:
             //playContentList(pZoneData.nZoneType, _strZoneFile, _rect!);
             widget = ContentListPlayer(
-              key: Key(_strZoneFile),
+              // 重载分区时实现对象会被销毁重建，但文件路径保持不变。
+              // 仅按路径复用 Widget 会保留旧 State，导致新实现不再执行
+              // initState 中的预加载与开播流程。
+              key: ObjectKey(_contentListPlayer),
               contentList: _strZoneFile,
               contentType: pZoneData.nZoneType,
               zone: _zoneId,
@@ -969,11 +1047,13 @@ class PlayerZoneImpl {
       throw StateError(
           'Content list player is not initialized for zone $_zoneId.');
     }
-    if (!await contentListPlayer.initZone(
+    final initialized = await contentListPlayer.initZone(
       context,
       firstProductIndex: _nStart,
       onFirstContentPreloaded: onFirstContentPreloaded,
-    )) {
+    );
+    // 分区重载会取消旧实现的预加载，这是正常退出，不应作为播放错误上报。
+    if (!initialized && !contentListPlayer.isReleased) {
       throw StateError('Content list preload failed for zone $_zoneId.');
     }
   }
@@ -1023,7 +1103,10 @@ class PlayerZoneImpl {
 
   void videoVolumeControl(bool bMute) {
     final player = _preloadedContent?.player ?? _player;
-    player?.setVolume(bMute ? cVOLUMESILENCE : cVOLUMEFULL);
+    if (isPlayerUsable(player)) {
+      unawaited(_observePlayerOperation('setVolume', _strZoneFile,
+          player!.setVolume(bMute ? cVOLUMESILENCE : cVOLUMEFULL)));
+    }
   }
 
   void videoStatusControl(int nVideoStatus) {
@@ -1031,12 +1114,14 @@ class PlayerZoneImpl {
       _nVideoStatus = nVideoStatus;
       final player = _preloadedContent?.player ?? _player;
       if (nVideoStatus == 1) {
-        if (player != null) {
-          unawaited(player.pause());
+        if (isPlayerUsable(player)) {
+          unawaited(_observePlayerOperation(
+              'pause', _strZoneFile, player!.pause()));
         }
       } else if (nVideoStatus == 2) {
-        if (player != null) {
-          unawaited(player.play());
+        if (isPlayerUsable(player)) {
+          unawaited(
+              _observePlayerOperation('play', _strZoneFile, player!.play()));
         }
       }
     }
@@ -1353,17 +1438,34 @@ class PlayerZoneImpl {
   Future<bool> rePlayVideo() async {
     final generation = _initGeneration;
     final player = _preloadedContent?.player ?? _player;
-    if (player == null) return false;
+    if (player == null || !isPlayerUsable(player)) return false;
 
     try {
-      await player.stop();
-      if (generation != _initGeneration) return false;
-      final source = _preloadedContent?.filePath ?? _strZoneFile;
-      await player.open(
-        Media(LibraryHelper.normalizeMediaSource(source)),
-        play: _nVideoStatus != 1,
-      );
-      if (generation != _initGeneration) return false;
+      if (_preloadedContent != null) {
+        await _preloadedContent!.ready();
+        if (generation != _initGeneration || !isPlayerUsable(player)) {
+          return false;
+        }
+      }
+      if (player.state.duration > Duration.zero) {
+        // 媒体仍驻留在播放器中：回到起点续播即可，
+        // 不再 stop()+open() 重新从磁盘加载。
+        await player.seek(Duration.zero);
+        if (generation != _initGeneration || !isPlayerUsable(player)) {
+          return false;
+        }
+        if (_nVideoStatus != 1) {
+          await player.play();
+        }
+      } else {
+        // 媒体已被卸载（如直播流无时长），只能重新加载。
+        final source = _preloadedContent?.filePath ?? _strZoneFile;
+        await openMediaQueued(player, Media(LibraryHelper.normalizeMediaSource(source)),
+            play: _nVideoStatus != 1, tag: source);
+        if (generation != _initGeneration || !isPlayerUsable(player)) {
+          return false;
+        }
+      }
       _rtAct = player.state.duration.inMilliseconds / 1000.0;
       return true;
     } catch (error, stackTrace) {
@@ -1386,14 +1488,102 @@ class PlayerZoneImpl {
       ),
     );
 
-    final video = Media(LibraryHelper.normalizeMediaSource(videoFile));
-    await player.open(video, play: false);
-    await player.setVolume(cVOLUMESILENCE);
+    try {
+      // DCM 解析（启动路径）也可能走到这里，必须与播放区共用同一串行队列，
+      // 避免探测用的临时 Player 与其他 Player 并发初始化媒体管线。
+      await openMediaQueued(player, Media(LibraryHelper.normalizeMediaSource(videoFile)),
+          play: false, tag: videoFile);
+      await _enqueueMediaLoad(() => player.setVolume(cVOLUMESILENCE),
+          timeout: const Duration(seconds: 5));
 
-    var duration = player.state.duration.inMilliseconds / 1000.0;
-    await player.dispose();
+      return player.state.duration.inMilliseconds / 1000.0;
+    } finally {
+      await disposePlayerSafe(player, videoFile);
+    }
+  }
 
-    return duration;
+  // media_kit 在 Windows 上对多个 Player 实例并发 open 时，命令响应可能丢失
+  // （表现为 open/setVolume 永不完成、Zone 初始化挂死、UI 黑屏）。所有媒体
+  // 加载与音量命令统一排队串行执行；超时置于任务内部，单条命令挂死时仅该
+  // 任务失败并释放队列，不会阻塞后续媒体加载。
+  static Future<void> _mediaLoadQueue = Future<void>.value();
+
+  static Future<T> _enqueueMediaLoad<T>(Future<T> Function() task,
+      {Duration timeout = const Duration(seconds: 15)}) {
+    final result = _mediaLoadQueue.then((_) => task().timeout(timeout,
+        onTimeout: () => throw TimeoutException('media load timed out')));
+    _mediaLoadQueue = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// media_kit 只在 dispose 流程后段才设置 disposed；从调用 dispose 开始就必须
+  /// 禁止新的播放命令，否则 pause/seek/play 仍可能在销毁间隙进入 native 层。
+  static final Expando<bool> _playerDisposalStarted =
+      Expando<bool>('playerDisposalStarted');
+
+  static bool isPlayerUsable(Player? player) {
+    if (player == null) return false;
+    if (_playerDisposalStarted[player] == true) return false;
+    final platform = player.platform;
+    if (platform is NativePlayer && platform.disposed) return false;
+    return true;
+  }
+
+  /// open 返回只代表 mpv 接受了 loadfile 命令；D3D11 硬解探测与视频输出
+  /// 初始化在 mpv 线程上继续运行，videoParams（宽高）稍后才上报。若此刻
+  /// 放行下一个 Player 的 open 或 ANGLE/D3D 纹理创建，双方会在显卡驱动层
+  /// 互相等待并阻塞平台线程，进而冻结整个 Dart 事件循环——所有 Dart 定时器
+  /// 停摆（曾实测约 30 秒），启动后停在开始画面。这里以 videoParams 出现
+  /// 有效宽高作为"媒体管线就绪"屏障；到期未上报则降级放行，不阻塞播放。
+  static Future<void> openMediaQueued(Player player, Media media,
+      {required bool play, required String tag}) {
+    return _enqueueMediaLoad(() async {
+      if (!isPlayerUsable(player)) {
+        throw StateError('Cannot open media with a disposed player: "$tag".');
+      }
+      final paramsReady = Completer<void>();
+      final paramsSub = player.stream.videoParams.listen((params) {
+        if ((params.w ?? 0) > 0 && (params.h ?? 0) > 0) {
+          if (!paramsReady.isCompleted) paramsReady.complete();
+        }
+      }, onDone: () {
+        if (!paramsReady.isCompleted) paramsReady.complete();
+      }, onError: (Object _) {
+        if (!paramsReady.isCompleted) paramsReady.complete();
+      });
+      try {
+        await player.open(media, play: play);
+        if (!isPlayerUsable(player)) {
+          throw StateError('Player was disposed while opening media: "$tag".');
+        }
+        await paramsReady.future.timeout(const Duration(seconds: 5));
+        // 留出短暂缓冲，让驱动层的纹理/硬解操作彻底收尾再放行下一个任务。
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      } on TimeoutException {
+        logW(
+            'PlayerZoneImpl - videoParams not reported within 5s for "$tag".');
+      } finally {
+        await paramsSub.cancel();
+      }
+    }, timeout: const Duration(seconds: 20));
+  }
+
+  /// Player.dispose 在视频控制器初始化未完成时会永久挂起（media_kit 内部
+  /// await videoControllerCompleter），并且 dispose 返回 5 秒后还会在 UI
+  /// 线程同步执行 mpv_terminate_destroy——销毁一个卡死的 mpv 会再次冻结
+  /// 事件循环。超时后放弃等待，避免拖死 Zone 初始化/释放链路。
+  static Future<void> disposePlayerSafe(Player? player, String tag) async {
+    if (player == null || !isPlayerUsable(player)) return;
+    _playerDisposalStarted[player] = true;
+    try {
+      await player.dispose().timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      logW(
+          'PlayerZoneImpl - player dispose timed out (abandoned) for "$tag".');
+    } catch (e, stackTrace) {
+      logE('PlayerZoneImpl - player dispose error for "$tag": $e', e,
+          stackTrace);
+    }
   }
 
   static Future<PreloadedContent?> preloadContent(
@@ -1456,50 +1646,60 @@ class PlayerZoneImpl {
             logD('PlayerZoneImpl - video height for "$filePath": $height.'),
       );
 
-      final controller = VideoController(
-        player,
-        configuration: VideoControllerConfiguration(
-          width: size?.width.toInt() ?? 800,
-          height: size?.height.toInt() ?? 600,
-        ),
-      );
+      // 控制器创建同样必须排队：VideoController 构造后会在下一帧回调里发起
+      // 原生 ANGLE/D3D 纹理创建（media_kit 源码注释明确说明原生侧会阻塞 UI
+      // 线程）。与其他 Player 的 open 并发时会在显卡驱动层互相等待并冻结
+      // 事件循环（21:36 会话实测：冻结约 30 秒，且纹理创建此后再未完成）。
+      final controller = await _enqueueMediaLoad<VideoController>(() async {
+        final created = VideoController(
+          player!,
+          configuration: VideoControllerConfiguration(
+            width: size?.width.toInt() ?? 800,
+            height: size?.height.toInt() ?? 600,
+          ),
+        );
+        // 原生纹理创建挂在"下一帧"回调上；若当时没有排定渲染帧，回调不会
+        // 被调度，这里主动请求一帧，防止 await 永久挂起拖死整个队列。
+        WidgetsBinding.instance.ensureVisualUpdate();
+        await created.platform.future;
+        return created;
+      }, timeout: const Duration(seconds: 10));
+      logD('PlayerZoneImpl - controller create completed for "$filePath".');
 
       final video = Media(LibraryHelper.normalizeMediaSource(filePath));
       logD('PlayerZoneImpl - open requested for "$filePath".');
-      await player.open(video, play: false);
+      await openMediaQueued(player, video, play: false, tag: filePath);
       logD('PlayerZoneImpl - open completed for "$filePath".');
       logD('PlayerZoneImpl - setVolume requested for "$filePath".');
-      await player.setVolume(
-          AppGlobal.videoVolume(pZoneData.bZoneMute, pZoneData.dVolume));
+      await _enqueueMediaLoad(
+          () => player!.setVolume(AppGlobal.videoVolume(
+              pZoneData.bZoneMute, pZoneData.dVolume)),
+          timeout: const Duration(seconds: 5));
       logD('PlayerZoneImpl - setVolume completed for "$filePath".');
 
-      unawaited(controller.platform.future.then((_) {
+      logI(
+          'PlayerZoneImpl - video controller ready for "$filePath"; texture: ${controller.id.value}; rect: ${controller.rect.value}.');
+      void logTextureUpdate() {
+        final textureId = controller.id.value;
+        final rect = controller.rect.value;
         logI(
-            'PlayerZoneImpl - video controller ready for "$filePath"; texture: ${controller.id.value}; rect: ${controller.rect.value}.');
-        void logTextureUpdate() {
-          final textureId = controller.id.value;
-          final rect = controller.rect.value;
-          logI(
-              'PlayerZoneImpl - video texture update for "$filePath"; texture: $textureId; rect: $rect.');
-          if (textureId != null && rect != null) {
-            controller.id.removeListener(logTextureUpdate);
-            controller.rect.removeListener(logTextureUpdate);
-          }
+            'PlayerZoneImpl - video texture update for "$filePath"; texture: $textureId; rect: $rect.');
+        if (textureId != null && rect != null) {
+          controller.id.removeListener(logTextureUpdate);
+          controller.rect.removeListener(logTextureUpdate);
         }
+      }
 
-        controller.id.addListener(logTextureUpdate);
-        controller.rect.addListener(logTextureUpdate);
-      }).catchError((Object error, StackTrace stackTrace) {
-        logE('PlayerZoneImpl - video controller failed for "$filePath": $error',
-            error, stackTrace);
-      }));
+      controller.id.addListener(logTextureUpdate);
+      controller.rect.addListener(logTextureUpdate);
+
       return PreloadedContent(
           type: cVIDEOTYPE,
           filePath: filePath,
           controller: controller,
           player: player);
     } catch (e, stackTrace) {
-      await player?.dispose();
+      await disposePlayerSafe(player, filePath);
       logE('PlayerZoneImpl - preloadVideoPlayer error: $e', e, stackTrace);
     }
 

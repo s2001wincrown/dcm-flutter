@@ -62,6 +62,7 @@ dependencies:
   flutter_libserialport: ^0.6.0
   transparent_image: ^2.0.1
   system_info3: ^4.0.2
+  ffi: ^2.2.0 # Windows 内存信息查询（system_info3 依赖的 wmic 已被新版 Windows 移除）
   image_size_getter: ^2.3.0
   flutter_udid: ^4.1.4
   unique_device_identifier: ^2.0.4

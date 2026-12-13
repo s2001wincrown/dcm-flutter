@@ -91,8 +91,11 @@ class PlayerScreenProvider extends ChangeNotifier {
   String _strTextPath = '';
   String _strBKMusic = '';
 
-  late DateTime _dwSecondTime;
-  late DateTime _dwVideoPause;
+  //late 字段只在特定启动路径上被赋值（如 CMS 不可达时 playImm 走 startTimer
+  //分支），后续读取会抛 LateInitializationError 并让 OnTimer 陷入异常死循环，
+  //界面永远得不到刷新（表现为整屏黑屏）。一律声明时给默认值兜底。
+  DateTime _dwSecondTime = DateTime.now();
+  DateTime _dwVideoPause = DateTime.now();
   DateTime? _dwLatestUDP;
 
   int _needBackToSchedule = 0;
@@ -117,8 +120,8 @@ class PlayerScreenProvider extends ChangeNotifier {
   int _nResetZoneThread = 0;
   int _nTotalZoneThread = 0;
 
-  late DateTime _dwStartTime;
-  late DateTime _dwFirstTime;
+  DateTime _dwStartTime = DateTime.now();
+  DateTime _dwFirstTime = DateTime.now();
 
   int _nCurrProduct = 0;
   int _lVideoStatus = 0;
@@ -495,6 +498,12 @@ class PlayerScreenProvider extends ChangeNotifier {
       _bIsTimeForNextPlaylist = false;
       _bIsTimeForNextGroup = false;
       logD('PlayerScreenProvider - OnTimer catch Exception: $e');
+      //异常路径也要消费已积累的 UI 刷新请求：zoneThreadCheck 等在抛异常前
+      //设置的 _needNotifyListeners 如果不消费，界面将永远停止重建（全黑）。
+      if (_needNotifyListeners) {
+        _needNotifyListeners = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -666,10 +675,10 @@ class PlayerScreenProvider extends ChangeNotifier {
     }
   }
 
-  void adjustPlayRect(ProductData pProductData) {
+  List<Future<void>> adjustPlayRect(ProductData pProductData) {
     //logI('PlayerScreenProvider - LoadCatalogue Step: %d, Current TID $pid.', 1, GetCurrentThreadId());
     //MatchZoneThread(nTotalZone);
-    matchZoneThreadByProduct(pProductData);
+    final zoneInitFutures = matchZoneThreadByProduct(pProductData);
     //logI('PlayerScreenProvider - LoadCatalogue Step: %d, Current TID $pid.', 2, GetCurrentThreadId());
     if (_bScreenLayoutChanged) {
       _bScreenLayoutChanged = false;
@@ -682,6 +691,8 @@ class PlayerScreenProvider extends ChangeNotifier {
       //changeFrameRgn();
       //DigitalSignageScreen.refresh;
     }
+
+    return zoneInitFutures;
   }
 
   void resetFirstFinished() {
@@ -1013,6 +1024,21 @@ class PlayerScreenProvider extends ChangeNotifier {
   }
 
   void playProduct(int nIndex, [bool bStart = false]) {
+    // 保持同步签名，内部异步执行：等所有播放区 initZone() 完成后再决策
+    // play()/rePlay() 并刷新 UI，避免渲染出黑屏容器且通知被吞掉。
+    //whenComplete 兜底：_playProduct 是 fire-and-forget 的，任何未捕获异常
+    //都不允许把 _bIsLoading 卡死、把 UI 通知吞掉（画面冻结/黑屏）。
+    //正常完成时此处重复复位是幂等的。
+    unawaited(_playProduct(nIndex, bStart).whenComplete(() {
+      _bIsLoading = false;
+      _needNotifyListeners = false;
+      notifyListeners();
+    }).catchError((Object e, StackTrace s) {
+      logE('PlayerScreenProvider - playProduct failed: $e', e, s);
+    }));
+  }
+
+  Future<void> _playProduct(int nIndex, [bool bStart = false]) async {
     logD(
         'PlayerScreenProvider - PlayProduct - Play Product: $nIndex; ${PlatformUtils().getMemoryLog()}.');
     //ContentMgr.Cleanup();
@@ -1045,7 +1071,7 @@ class PlayerScreenProvider extends ChangeNotifier {
       return;
     }
 
-    adjustPlayRect(pProductData);
+    final zoneInitFutures = adjustPlayRect(pProductData);
     if (_nTotalZoneThread < 1) {
       _bNeedPlayNextProduct = true;
       return;
@@ -1053,6 +1079,21 @@ class PlayerScreenProvider extends ChangeNotifier {
 
     _bIsLoading = true;
     //stopPlayingTimer();
+
+    // 等所有播放区 initZone() 完成后再进入播放判定循环：
+    // play()/rePlay() 依据真实的 isPlaying()/isZoneFinish() 状态决策；
+    // initZone 的 finally 不会再覆盖这里设置的播放标志；
+    // 尾部 notifyListeners() 触发时播放区已可渲染，首帧不再黑屏。
+    // 看门狗：个别 Zone 的 initZone 若因底层媒体命令无响应而挂起，
+    // 不能让整个 playProduct 永久停滞（否则 _bIsLoading 卡死、UI 永不
+    // 重建导致黑屏）。超时/异常后继续推进播放流程并刷新 UI。
+    try {
+      await Future.wait(zoneInitFutures)
+          .timeout(const Duration(seconds: 30));
+    } catch (error, stackTrace) {
+      logE('PlayerScreenProvider - playProduct zone init wait failed: $error',
+          error, stackTrace);
+    }
 
     //::SetCursorPos(GetSystemMetrics(SM_CXSCREEN)+10000, GetSystemMetrics(SM_CYSCREEN)+10000);
     dcmShowCursor(false);
@@ -1287,13 +1328,29 @@ class PlayerScreenProvider extends ChangeNotifier {
     logI('Match Thread Count step 3, TID $pid.');
   }
 
-  void matchZoneThreadByProduct(ProductData pProductData) {
+  List<Future<void>> matchZoneThreadByProduct(ProductData pProductData) {
+    final zoneInitFutures = <Future<void>>[];
     int i = 0;
     while (i < _playerZones.length) {
       PlayerZoneImpl pThread = _playerZones.elementAt(i);
 
-      pThread.stopPlay();
-      ZoneData? pData = pProductData.getZoneData(pThread.getZone());
+      // 若该播放区在新旧 Product 中的媒体完全相同，就不要 stopPlay()：
+      // media_kit 的 stop() 会卸载媒体，随后 initZone 只能重新 open() 读盘。
+      // 跳过它，initZone 会走「原地 seek(0)+play」的快捷路径，不产生重新加载。
+      final oldZone = pThread.getZoneData();
+      final newZone = pProductData.getZoneData(pThread.getZone());
+      final bSameContent = pThread.getZone() > -1 &&
+          oldZone != null &&
+          newZone != null &&
+          newZone.nZoneType >= 0 &&
+          newZone.strZoneFile.isNotEmpty &&
+          oldZone.nZoneType == newZone.nZoneType &&
+          oldZone.strZoneFile == newZone.strZoneFile;
+      if (!bSameContent) {
+        pThread.stopPlay();
+      }
+
+      ZoneData? pData = newZone;
       if (pData != null) {
         if (pThread.getEffect() != pData.getZoneEffect()) {
           pThread.setZone(-1);
@@ -1318,7 +1375,7 @@ class PlayerScreenProvider extends ChangeNotifier {
           pThread.setWindowRect(playSkin.getZoneRect(pData.nZoneID));
           pThread.setZoneData(pData);
 
-          unawaited(pThread.initZone());
+          zoneInitFutures.add(pThread.initZone());
         }
       }
     }
@@ -1357,6 +1414,8 @@ class PlayerScreenProvider extends ChangeNotifier {
         ::ShowWindow(hwnd, SW_SHOW);
       }*/
     }
+
+    return zoneInitFutures;
   }
 
   void deleteZoneThread(int nZone) {
@@ -2118,16 +2177,21 @@ class PlayerScreenProvider extends ChangeNotifier {
 
           if (!bCanPlay) {
             if (ScheduleList().count > 1) {
-              while (true) {
+              // 有界尝试：playNextFile() 可能一直返回失败（例如整个 playlist
+              // 没有可播的 Catalogue），无限循环会让启动卡死在这里。
+              final int nMaxTry = ScheduleList().count;
+              for (int nTry = 0; nTry < nMaxTry && !bCanPlay; nTry++) {
                 var playNextResult = ScheduleList().playNextFile();
-                if (playNextResult.status) {
-                  //if (ScheduleList().LoadCatalogue(strDCMFile))
-                  if (loadCatalogue(playNextResult.strDCMFile!, true)) {
-                    if (ScheduleList().isCatalogueCanPlay()) {
-                      bCanPlay = true;
-                      _strDCMFile = playNextResult.strDCMFile!;
-                      break;
-                    }
+                if (!playNextResult.status ||
+                    playNextResult.strDCMFile == null) {
+                  logW(
+                      'PlayerScreenProvider - _readyForPlay: playNextFile failed after $nTry tries.');
+                  break;
+                }
+                if (loadCatalogue(playNextResult.strDCMFile!, true)) {
+                  if (ScheduleList().isCatalogueCanPlay()) {
+                    bCanPlay = true;
+                    _strDCMFile = playNextResult.strDCMFile!;
                   }
                 }
               }

@@ -44,6 +44,7 @@ class ContentListPlayerImpl {
   bool _bIsLoading = false;
   bool _bIsPreloading = false;
   bool _bNeedStop = false;
+  bool _isReleased = false;
 
   int _nCurrProduct = 0;
   final int _nContentType;
@@ -68,6 +69,7 @@ class ContentListPlayerImpl {
   }
 
   bool get bIsLoading => _bIsLoading || _bIsPreloading;
+  bool get isReleased => _isReleased;
   void setIsLoading(bool value) {
     _bIsLoading = value;
   }
@@ -363,6 +365,7 @@ class ContentListPlayerImpl {
     int firstProductIndex = 0,
     VoidCallback? onFirstContentPreloaded,
   }) async {
+    if (_isReleased) return false;
     _bIsPreloading = true;
     stop();
     if (_lstProduct == null) {
@@ -391,17 +394,45 @@ class ContentListPlayerImpl {
               ...products.where((product) => !identical(product, firstProduct)),
             ];
 
+      var nReused = 0;
+      var nLoaded = 0;
       for (final product in preloadOrder) {
+        if (_isReleased) return false;
         if (!isOutdated(product)) {
           for (final zoneData in product.lstZone) {
+            // 重载会释放旧内容列表并替换其 Widget。旧任务不得再用已停用
+            // State 的 context 预缓存图片，也不能继续向已释放缓存写入数据。
+            if (_isReleased) return false;
+            // 媒体路径由媒体类型 (nZoneType) 决定：类型 + 文件名即唯一确定
+            // 一个媒体文件。这里先解析成绝对路径作为缓存 key，播放侧按同一
+            // 规则解析，天然命中同一个 key。
+            final filePath = Utils.getFilePath(
+                zoneData.strZoneFile, zoneData.nZoneType, _nContentType,
+                _strCompany);
+            if (filePath.isEmpty) continue;
+            // 已缓存且仍是同一个 Player 实例 → 直接复用，绝不重复 open。
+            final cached = _mapPreloadedContents![filePath];
+            if (cached != null && cached.player != null) {
+              nReused++;
+              continue;
+            }
             final preloadedContent = await PlayerZoneImpl.preloadContent(
               zoneData,
               context,
+              filePath: filePath,
               company: _strCompany,
             );
+            if (_isReleased) {
+              await preloadedContent?.release();
+              return false;
+            }
             if (preloadedContent != null) {
-              _mapPreloadedContents![preloadedContent.filePath] =
-                  preloadedContent;
+              // 同一路径的旧缓存先释放，避免 Player 泄漏。
+              if (cached != null) {
+                unawaited(cached.release());
+              }
+              _mapPreloadedContents![filePath] = preloadedContent;
+              nLoaded++;
             }
           }
         }
@@ -410,6 +441,8 @@ class ContentListPlayerImpl {
           onFirstContentPreloaded?.call();
         }
       }
+      logI(
+          '''ContentListPlayerImpl - preload finished; reused: $nReused, newly loaded: $nLoaded, cached total: ${_mapPreloadedContents!.length}.''');
     } catch (_) {
       _bIsLoading = false;
       rethrow;
@@ -474,6 +507,8 @@ class ContentListPlayerImpl {
   }
 
   Future<void> release() async {
+    _isReleased = true;
+    _bIsPreloading = false;
     _bIsPlaying = false;
     final players = List<PlayerZoneImpl>.of(_players);
     _players.clear();
@@ -708,33 +743,35 @@ class ContentListPlayerImpl {
   }
 
   bool notNeedStop(ZoneData pCurr, ZoneData? pNext) {
-    /*if (pCurr.nZoneType == cVIDEOTYPE) {
-      if (pNext != null) {
-        if (pNext.nZoneType == cVIDEOTYPE) {
-          return true;
-        } else {
-          pNext = null;
-        }
-      }
+    // 没有下一个 zone 数据？那肯定要 stop/dispose
+    if (pNext == null) return false;
 
-      return false;
+    // 同类型 —— Player 对象可复用，media_kit 的 open() 会平滑过渡
+    final sameType = pCurr.nZoneType == pNext.nZoneType;
+
+    // 同一个文件 —— 连 open() 都省，只 seek(0) + play()
+    final currFile = Utils.getFilePath(
+        pCurr.strZoneFile, pCurr.nZoneType, _nContentType, _strCompany);
+    final nextFile = Utils.getFilePath(
+        pNext.strZoneFile, pNext.nZoneType, _nContentType, _strCompany);
+    final sameFile = currFile.isNotEmpty && currFile == nextFile;
+
+    logD(
+        '''ContentListPlayerImpl - notNeedStop: type=$sameType, file=$sameFile, curr=$currFile, next=$nextFile.''');
+
+    if (sameFile) return true;
+    if (sameType &&
+        (pCurr.nZoneType == cVIDEOTYPE ||
+            pCurr.nZoneType == cSTREAMINGTYPE ||
+            pCurr.nZoneType == cTVCAPTURETYPE ||
+            pCurr.nZoneType == cWEBCAMTYPE)) {
+      return true;
     }
-
-    if (pCurr.nZoneType == cIMAGETYPE ||
-        pCurr.nZoneType == cFLASHTYPE ||
-        pCurr.nZoneType == cWEBPAGETYPE) {
-      if (pNext != null) {
-        int nNextContentType = pNext.nZoneType;
-        pNext = null;
-        if ((pCurr.nZoneType == cIMAGETYPE && nNextContentType == cIMAGETYPE) ||
-            (pCurr.nZoneType == cFLASHTYPE && nNextContentType == cFLASHTYPE) ||
-            (pCurr.nZoneType == cWEBPAGETYPE &&
-                nNextContentType == cWEBPAGETYPE)) {
-          return true;
-        }
-      }
-    }*/
-
+    if (sameType &&
+        (pCurr.nZoneType == cIMAGETYPE ||
+            pCurr.nZoneType == cWEBPAGETYPE)) {
+      return true;
+    }
     return false;
   }
 

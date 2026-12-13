@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:xml/xml.dart' as xml;
 
+import 'package:dcm/backend/utils/log_utils.dart';
+
 /// XML节点包装器类
 class XmlNodeWrapper {
   final xml.XmlNode? _node;
@@ -471,7 +473,7 @@ class XmlDocumentWrapper {
       final contents = file.readAsStringSync();
       _xmldoc = xml.XmlDocument.parse(contents);
     } catch (e) {
-      debugPrint('Error loading XML file: $e');
+      logW('Error loading XML file: $e');
       return false;
     }
 
@@ -482,7 +484,8 @@ class XmlDocumentWrapper {
     try {
       _xmldoc = xml.XmlDocument.parse(xmlString);
     } catch (e) {
-      debugPrint('Error parsing XML string: $e');
+      // 常见于 CMS/网络端点返回 HTML 错误页被当作 XML 解析，调用方有兜底。
+      logW('Error parsing XML string: $e');
       return false;
     }
 

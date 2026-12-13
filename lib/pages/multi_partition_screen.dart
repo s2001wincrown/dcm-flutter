@@ -139,7 +139,18 @@ class _DigitalSignageScreenState extends State<DigitalSignageScreen> {
     // Preload uses `context` (e.g. `precacheImage`), so run it after
     // the first frame to avoid accessing InheritedWidgets during initState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Provider.of<PlayerScreenProvider>(context, listen: false).playImm();
+      // playImm 链路中的 native_window_set_bounds（Window.bounds=）会在原生
+      // 侧同步回调 Flutter 帧调度（ffiClosure -> PlatformDispatcher._beginFrame）。
+      // 若在 postFrameCallback（帧处理进行中）内同步执行，调度器重入触发
+      // 'schedulerPhase == SchedulerPhase.idle' 断言，playImm 被中断，
+      // 启动停在开始画面。延迟到当前帧完全结束后再启动播放链。
+      Future<void>.delayed(Duration.zero, () {
+        Provider.of<PlayerScreenProvider>(context, listen: false)
+            .playImm()
+            .catchError((Object e, StackTrace s) {
+          logE('DigitalSignageScreen - playImm failed: $e', e, s);
+        });
+      });
       _focusNode.requestFocus();
       //_preloadAllContents();
     });
