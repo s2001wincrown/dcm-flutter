@@ -18,6 +18,7 @@ import 'package:dcm/backend/providers/player_screen_provider.dart';
 import 'package:dcm/backend/services/channel_schedule_impl.dart';
 import 'package:dcm/backend/services/content_file_impl.dart';
 import 'package:dcm/backend/services/content_sync_background_service.dart';
+import 'package:dcm/backend/services/desktop_capture_service.dart';
 import 'package:dcm/backend/services/integrity_check.dart';
 import 'package:dcm/backend/services/schedulelist_impl.dart';
 import 'package:dcm/backend/utils/log_utils.dart';
@@ -89,6 +90,14 @@ class HttpManagementServer {
 
   Future<void> _handleRequest(HttpRequest request) async {
     try {
+      // 桌面采集预览：免鉴权，方便直接用浏览器或播放器打开画面。
+      if (request.uri.path == '/preview' ||
+          request.uri.path.startsWith('/preview/')) {
+        if (await DesktopCaptureService.instance.previewServer
+            .handle(request)) {
+          return;
+        }
+      }
       if (request.method == 'GET' && request.uri.path == '/') {
         await _writeHtml(request.response, _managementPage);
         return;

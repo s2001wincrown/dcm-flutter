@@ -8,8 +8,11 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
+  "h264_encoder.cpp"
   "main.cpp"
   "ppt_viewer_plugin.cpp"
+  "rtmp_publisher.cpp"
+  "screen_capture_plugin.cpp"
   "utils.cpp"
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
@@ -36,6 +39,18 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE flutter_wrapper_plugin)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
+# 桌面采集：GDI 抓屏 + GDI+ JPEG 预览 + Media Foundation H.264 + RTMP(Winsock)。
+target_link_libraries(${BINARY_NAME} PRIVATE
+  "gdiplus.lib"
+  "mf.lib"
+  "mfplat.lib"
+  "mfuuid.lib"
+  "ole32.lib"
+  "oleaut32.lib"
+  "strmiids.lib"
+  "wmcodecdspuuid.lib"
+  "ws2_32.lib"
+)
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.

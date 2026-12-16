@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:ui';
@@ -10,8 +11,10 @@ import 'package:dcm/backend/net/netdef.dart';
 import 'package:dcm/backend/providers/player_screen_provider.dart';
 import 'package:dcm/backend/services/app_watchdog.dart';
 import 'package:dcm/backend/services/content_sync_background_service.dart';
+import 'package:dcm/backend/services/desktop_capture_service.dart';
 import 'package:dcm/backend/services/http_management_server.dart';
 import 'package:dcm/backend/services/schedulelist_impl.dart';
+import 'package:dcm/backend/services/webrtc_publishing_service.dart';
 import 'package:dcm/backend/utils/l10n_utils.dart';
 import 'package:dcm/backend/utils/log_utils.dart';
 import 'package:dcm/backend/utils/multi_screen_service.dart';
@@ -65,6 +68,14 @@ void _registerContentSyncPlayerRefreshPort() {
           playerScreenProvider.onMessageAH(messageInfo.messageID,
               messageInfo.status, messageInfo.messageName);
         }
+      } else if (messageInfo.messageID == PlayerNotice.eWEBRTCNOTICE.index) {
+        // WebRTC 只能在主 Isolate 运行，命令由后台 Isolate 转交过来。
+        try {
+          handleWebRtcCommandInMain(
+              jsonDecode(messageInfo.messageName) as Map<String, dynamic>);
+        } catch (error, stack) {
+          logE('WebRTC command handling failed: $error', error, stack);
+        }
       }
     }
   });
@@ -86,6 +97,8 @@ void main(List<String> arguments) async {
     logE('Failed to start HTTP management server: $error', error, stack);
   }
   _registerContentSyncPlayerRefreshPort();
+  // 主 Isolate 产生的 WebRTC 信令回传给后台 Isolate 的 CMS WebSocket。
+  registerWebRtcWorkerBridge();
   workerManager.log = true;
   await workerManager.init(dynamicSpawning: true);
   await L10n.init();
@@ -189,6 +202,10 @@ void main(List<String> arguments) async {
       child: const DigitalSignageApp(),
     ),
   );
+  // 桌面采集依赖原生侧与（Android）MediaProjection 授权，放到首帧之后启动。
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(DesktopCaptureService.instance.startFromSettings());
+  });
   AppWatchdog.startUiHeartbeat();
 }
 

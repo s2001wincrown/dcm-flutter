@@ -131,6 +131,26 @@ class AppGlobal {
 
   static int statusCheckInterval = 60; //seconds
 
+  // Desktop Capture
+  // monitor: -1 表示所有桌面，0 表示 displayId=0，"0,1" 表示采集 displayId 0 和 1。
+  static int captureEnable = 0;
+  static String captureMonitor = '0';
+  static String captureRect = '';
+  static int captureRtmpEnable = 1; //RTMP 推流开关
+  static String captureRtmpUrl =
+      'rtmp://127.0.0.1:1935/live/{uniqueName}_0{displayId}';
+  static String captureEncoder = 'x264';
+  static int captureBitrate = 4000; //kbps
+  static int captureFps = 25;
+  static int captureGop = 50;
+  static int captureWidth = 0; //0 表示使用实际采集尺寸
+  static int captureHeight = 0;
+  static int capturePreviewEnable = 1; //MJPEG 预览开关（复用管理端口）
+  static int capturePreviewWidth = 640;
+  static int capturePreviewHeight = 360;
+  static int capturePreviewQuality = 70;
+  static int capturePreviewFps = 15; //预览帧率上限
+
   // Other
   static int copyFileQueueSize = 8 * 1024 * 1024;
   static int maxApprovalLevel = 0;
@@ -257,6 +277,27 @@ class AppGlobal {
     'ContentSync.GetEventDisplay': (v) =>
         getEventDisplay = (v == '1' || v.equalsIgnoreCase('true')),
     'ContentSync.timeServerUrl': (v) => timeServerUrl = v,
+    // Desktop Capture
+    'Global Setting.CaptureEnable': (v) => captureEnable = int.parse(v),
+    'Global Setting.CaptureMonitor': (v) => captureMonitor = v,
+    'Global Setting.CaptureRect': (v) => captureRect = v,
+    'Global Setting.CaptureRtmpEnable': (v) => captureRtmpEnable = int.parse(v),
+    'Global Setting.CaptureRtmpUrl': (v) => captureRtmpUrl = v,
+    'Global Setting.CaptureEncoder': (v) => captureEncoder = v,
+    'Global Setting.CaptureBitrate': (v) => captureBitrate = int.parse(v),
+    'Global Setting.CaptureFps': (v) => captureFps = int.parse(v),
+    'Global Setting.CaptureGop': (v) => captureGop = int.parse(v),
+    'Global Setting.CaptureWidth': (v) => captureWidth = int.parse(v),
+    'Global Setting.CaptureHeight': (v) => captureHeight = int.parse(v),
+    'Global Setting.CapturePreviewEnable': (v) =>
+        capturePreviewEnable = int.parse(v),
+    'Global Setting.CapturePreviewWidth': (v) =>
+        capturePreviewWidth = int.parse(v),
+    'Global Setting.CapturePreviewHeight': (v) =>
+        capturePreviewHeight = int.parse(v),
+    'Global Setting.CapturePreviewQuality': (v) =>
+        capturePreviewQuality = int.parse(v),
+    'Global Setting.CapturePreviewFps': (v) => capturePreviewFps = int.parse(v),
   };
 
   static final Map<String, String Function()> _getters = {
@@ -368,6 +409,25 @@ class AppGlobal {
     'ContentSync.AutoSyncTime': () => autoSyncTime.toString(),
     'ContentSync.GetEventDisplay': () => getEventDisplay.toString(),
     'ContentSync.timeServerUrl': () => timeServerUrl,
+    // Desktop Capture
+    'Global Setting.CaptureEnable': () => captureEnable.toString(),
+    'Global Setting.CaptureMonitor': () => captureMonitor,
+    'Global Setting.CaptureRect': () => captureRect,
+    'Global Setting.CaptureRtmpEnable': () => captureRtmpEnable.toString(),
+    'Global Setting.CaptureRtmpUrl': () => captureRtmpUrl,
+    'Global Setting.CaptureEncoder': () => captureEncoder,
+    'Global Setting.CaptureBitrate': () => captureBitrate.toString(),
+    'Global Setting.CaptureFps': () => captureFps.toString(),
+    'Global Setting.CaptureGop': () => captureGop.toString(),
+    'Global Setting.CaptureWidth': () => captureWidth.toString(),
+    'Global Setting.CaptureHeight': () => captureHeight.toString(),
+    'Global Setting.CapturePreviewEnable': () => capturePreviewEnable.toString(),
+    'Global Setting.CapturePreviewWidth': () => capturePreviewWidth.toString(),
+    'Global Setting.CapturePreviewHeight': () =>
+        capturePreviewHeight.toString(),
+    'Global Setting.CapturePreviewQuality': () =>
+        capturePreviewQuality.toString(),
+    'Global Setting.CapturePreviewFps': () => capturePreviewFps.toString(),
   };
 
   static Map<String, dynamic> snapshot() {

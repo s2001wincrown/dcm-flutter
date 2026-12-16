@@ -8,6 +8,7 @@ class MainActivity : FlutterActivity() {
     private var multiScreenPlugin: MultiScreenPlugin? = null
     private var secondaryDisplays: SecondaryDisplayController? = null
     private var webRtcProjectionPlugin: WebRtcProjectionPlugin? = null
+    private var screenCapturePlugin: ScreenCapturePlugin? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -20,9 +21,13 @@ class MainActivity : FlutterActivity() {
         webRtcProjectionPlugin = WebRtcProjectionPlugin().also {
             flutterEngine.plugins.add(it)
         }
+        screenCapturePlugin = ScreenCapturePlugin().also {
+            flutterEngine.plugins.add(it)
+        }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        screenCapturePlugin = null
         webRtcProjectionPlugin = null
         secondaryDisplays?.stop()
         secondaryDisplays = null

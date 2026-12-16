@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dcm/backend/net/content_sync_service.dart';
 import 'package:dcm/backend/utils/log_utils.dart';
 import 'package:dcm/backend/utils/platform_utils.dart';
 import 'package:flutter/services.dart';
@@ -160,9 +161,12 @@ class WebRtcPublishingService {
     final pc = await createPeerConnection(_pcConfig);
     _pc = pc;
 
-    // 直接把整个本地流加进去
-    if (_localStream != null) {
-      await pc.addStream(_localStream!);
+    // Unified Plan 下 addStream 会触发原生断言（SIGABRT），必须逐轨 addTrack。
+    final stream = _localStream;
+    if (stream != null) {
+      for (final track in stream.getTracks()) {
+        await pc.addTrack(track, stream);
+      }
     }
 
     pc.onIceCandidate = (candidate) {
@@ -364,4 +368,79 @@ void registerWebRtcSignalingEmitters({
 }) {
   _EmitSignaling.instance.onSdp = onSdp;
   _EmitSignaling.instance.onIce = onIce;
+}
+
+/// 主 Isolate 启动时调用：把本地 SDP/ICE 转发给后台 Isolate 的 CMS WebSocket。
+///
+/// flutter_webrtc 只能在主 Isolate 运行（EventChannel 不支持后台 Isolate），
+/// 而 WebSocket 连接在后台 Isolate，因此信令需要跨 Isolate 回传。
+void registerWebRtcWorkerBridge() {
+  registerWebRtcSignalingEmitters(
+    onSdp: ({
+      required String targetId,
+      required String type,
+      required String sdp,
+    }) {
+      notifyWorkerWebRtcSignal({
+        'action': 'emitSdp',
+        'targetId': targetId,
+        'type': type,
+        'sdp': sdp,
+      });
+    },
+    onIce: ({
+      required String targetId,
+      required String candidate,
+      required String sdpMid,
+      required int? sdpMLineIndex,
+    }) {
+      notifyWorkerWebRtcSignal({
+        'action': 'emitIce',
+        'targetId': targetId,
+        'candidate': candidate,
+        'sdpMid': sdpMid,
+        'sdpMLineIndex': sdpMLineIndex,
+      });
+    },
+  );
+}
+
+/// 在主 Isolate 处理后台 Isolate 转来的 WebRTC 命令。
+void handleWebRtcCommandInMain(Map<String, dynamic> payload) {
+  final service = WebRtcPublishingService.instance;
+  switch (payload['action']) {
+    case 'start':
+      unawaited(service.startCapture(
+        targetId: payload['targetId']?.toString() ?? 'local',
+        displayId: (payload['displayId'] as num?)?.toInt(),
+        width: (payload['width'] as num?)?.toInt(),
+        height: (payload['height'] as num?)?.toInt(),
+        frameRate: (payload['frameRate'] as num?)?.toInt() ?? 30,
+        withAudio: payload['withAudio'] == true,
+      ));
+      break;
+    case 'sdp':
+      final desc = RTCSessionDescription(
+        payload['sdp']?.toString() ?? '',
+        payload['type']?.toString() ?? 'offer',
+      );
+      if (payload['isOffer'] == true) {
+        unawaited(service.handleRemoteOffer(desc));
+      } else {
+        unawaited(service.handleRemoteAnswer(desc));
+      }
+      break;
+    case 'ice':
+      unawaited(service.addRemoteIceCandidate(RTCIceCandidate(
+        payload['candidate']?.toString() ?? '',
+        payload['sdpMid']?.toString() ?? '',
+        (payload['sdpMLineIndex'] as num?)?.toInt() ?? 0,
+      )));
+      break;
+    case 'stop':
+      unawaited(service.close());
+      break;
+    default:
+      logW('WebRtc - unknown action: ${payload['action']}');
+  }
 }

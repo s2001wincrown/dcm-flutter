@@ -28,6 +28,9 @@ import 'package:path/path.dart' as path;
 const String kContentSyncPlayerRefreshPortName =
     'content_sync_player_refresh_port';
 
+/// 后台 Isolate 的命令端口名（与 content_sync_background_service 注册的一致）。
+const String kContentSyncWorkerCommandPortName = 'content_sync_command_port';
+
 void notifyMainIsolatePlaylistRefresh(int nCmd, int ntype, [String? content]) {
   final SendPort? sendPort =
       IsolateNameServer.lookupPortByName(kContentSyncPlayerRefreshPortName);
@@ -37,6 +40,26 @@ void notifyMainIsolatePlaylistRefresh(int nCmd, int ntype, [String? content]) {
   messageInfo.messageName = content ?? '';
   String msgInfo = jsonEncode(messageInfo.toJson());
   sendPort?.send(msgInfo);
+}
+
+/// 后台 Isolate 把 WebRTC 命令转交给主 Isolate 执行。
+///
+/// flutter_webrtc 依赖 EventChannel，后台 Isolate 不支持 setMessageHandler，
+/// 因此捕获与 PeerConnection 只能在主 Isolate 运行。
+void notifyMainIsolateWebRtc(Map<String, dynamic> payload) {
+  notifyMainIsolatePlaylistRefresh(
+      PlayerNotice.eWEBRTCNOTICE.index, 0, jsonEncode(payload));
+}
+
+/// 主 Isolate 把 WebRTC 产生的 SDP/ICE 回传给后台 Isolate 的 CMS WebSocket。
+void notifyWorkerWebRtcSignal(Map<String, dynamic> payload) {
+  final SendPort? sendPort =
+      IsolateNameServer.lookupPortByName(kContentSyncWorkerCommandPortName);
+  var messageInfo = MessageInfo();
+  messageInfo.messageID = PlayerNotice.eWEBRTCNOTICE.index;
+  messageInfo.status = 0;
+  messageInfo.messageName = jsonEncode(payload);
+  sendPort?.send(jsonEncode(messageInfo.toJson()));
 }
 
 class ContentSyncService {

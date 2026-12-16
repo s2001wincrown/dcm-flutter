@@ -31,6 +31,9 @@ class SecondaryDisplayController(private val activity: Activity) :
     companion object {
         private const val TAG = "SecondaryDisplay"
         private const val ENTRYPOINT = "multiScreenMain"
+
+        /** 等待主线程队列里已排队的帧回调执行完，再销毁引擎。 */
+        private const val ENGINE_DESTROY_DELAY_MS = 300L
     }
 
     private val displayManager =
@@ -166,15 +169,17 @@ class SecondaryDisplayController(private val activity: Activity) :
     private fun destroy(session: Session) {
         if (session.destroyed) return
         session.destroyed = true
-        try {
-            session.presentation.dismiss()
-        } catch (t: Throwable) {
-            Log.w(TAG, "dismiss presentation failed", t)
-        }
+        // 先解绑 FlutterView，让引擎的渲染表面（ImageReader/视频纹理）立即释放，
+        // 避免卸下 Presentation 时还有帧在往已销毁的表面上写。
         try {
             session.view.detachFromFlutterEngine()
         } catch (t: Throwable) {
             Log.w(TAG, "detach flutter view failed", t)
+        }
+        try {
+            session.presentation.dismiss()
+        } catch (t: Throwable) {
+            Log.w(TAG, "dismiss presentation failed", t)
         }
         try {
             session.screenPlugin.unregister()
@@ -186,11 +191,17 @@ class SecondaryDisplayController(private val activity: Activity) :
         } catch (t: Throwable) {
             Log.w(TAG, "detach engine from activity failed", t)
         }
-        try {
-            session.engine.destroy()
-        } catch (t: Throwable) {
-            Log.w(TAG, "destroy engine failed", t)
-        }
+        // engine.destroy() 会同步把 FlutterJNI 从 native 解绑。若此时主线程队列里
+        // 还有已排队的 ImageReader onImageAvailable 回调，随后执行就会触发
+        // "Cannot execute operation because FlutterJNI is not attached to native"
+        // 并杀死进程。延迟销毁，让这些回调先跑完。
+        handler.postDelayed({
+            try {
+                session.engine.destroy()
+            } catch (t: Throwable) {
+                Log.w(TAG, "destroy engine failed", t)
+            }
+        }, ENGINE_DESTROY_DELAY_MS)
     }
 
     private class Session(

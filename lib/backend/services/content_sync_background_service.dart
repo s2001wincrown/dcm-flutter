@@ -15,6 +15,8 @@ import 'package:dcm/backend/net/player_path_service.dart';
 import 'package:dcm/backend/net/player_task_file.dart';
 import 'package:dcm/backend/net/sync_http_client.dart';
 import 'package:dcm/backend/utils/log_utils.dart';
+import 'package:dcm/proto/websocket_def.pb.dart'
+    show CommandType, RtcSdpCommand, RtcIceCommand;
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
 import 'package:worker_manager/worker_manager.dart';
@@ -162,6 +164,44 @@ class ContentSyncBackgroundService {
           kContentSyncCommandPortName,
         );
 
+        // 主 Isolate 产生的 WebRTC 信令通过同一端口回传，由本 Isolate 的
+        // WebSocket 发送给 CMS。
+        void forwardWebRtcSignal(String content) {
+          try {
+            final map = jsonDecode(content) as Map<String, dynamic>;
+            switch (map['action']) {
+              case 'emitSdp':
+                final type = map['type']?.toString() ?? 'offer';
+                cmsWebSocket.sendCommand(
+                  type == 'answer'
+                      ? CommandType.CMD_WEBRTC_ANSWER
+                      : CommandType.CMD_WEBRTC_OFFER,
+                  RtcSdpCommand()
+                    ..targetId = map['targetId']?.toString() ?? ''
+                    ..fromId = ''
+                    ..type = type
+                    ..sdp = map['sdp']?.toString() ?? '',
+                );
+                break;
+              case 'emitIce':
+                cmsWebSocket.sendCommand(
+                  CommandType.CMD_WEBRTC_ICE,
+                  RtcIceCommand()
+                    ..targetId = map['targetId']?.toString() ?? ''
+                    ..fromId = ''
+                    ..candidate = map['candidate']?.toString() ?? ''
+                    ..sdpMid = map['sdpMid']?.toString() ?? ''
+                    ..sdpMLineIndex = (map['sdpMLineIndex'] as num?)?.toInt() ?? 0,
+                );
+                break;
+              default:
+                logW('unknown WebRTC signal action: ${map['action']}', syncTag);
+            }
+          } catch (error, stack) {
+            logE('WebRTC signal forward failed: $error', error, stack, syncTag);
+          }
+        }
+
         // 监听来自主 Isolate 的消息
         workerReceivePort.listen((message) {
           MessageInfo? messageInfo;
@@ -185,6 +225,9 @@ class ContentSyncBackgroundService {
               } else {
                 syncRequestedBeforeReady = true;
               }
+            } else if (messageInfo.messageID ==
+                PlayerNotice.eWEBRTCNOTICE.index) {
+              forwardWebRtcSignal(messageInfo.messageName);
             }
           }
         });

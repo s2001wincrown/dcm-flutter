@@ -283,9 +283,7 @@ class _SlideshowState extends State<Slideshow>
             : FadeInImage(
                 placeholder: Image.memory(kTransparentImage).image,
                 image: FileImage(File(imageUrls[_currentIndex])),
-                fit: (_slideShowData != null && _slideShowData!.bAspectRatio)
-                    ? BoxFit.contain
-                    : BoxFit.fill,
+                fit: fit,
                 width: widget.rect.width,
                 height: widget.rect.height,
                 imageErrorBuilder: (context, error, stackTrace) {
