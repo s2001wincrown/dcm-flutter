@@ -283,7 +283,17 @@ void RtmpPublisher::SetSequenceHeader(const std::vector<uint8_t>& header) {
 
 bool RtmpPublisher::PublishVideo(const uint8_t* data, size_t size,
                                  uint32_t timestamp_ms, bool keyframe) {
+  ReportProgress("RTMP publish worker is processing a video frame");
   if (!configured_) {
+    last_error_ = "RTMP URL is not configured";
+    return false;
+  }
+  if (data == nullptr || size == 0) {
+    last_error_ = "H.264 video frame is empty";
+    return false;
+  }
+  if (sequence_header_.size() < 7 || sequence_header_[0] != 1) {
+    last_error_ = "valid AVCDecoderConfigurationRecord is not available";
     return false;
   }
   if (!EnsureConnected()) {
@@ -291,22 +301,29 @@ bool RtmpPublisher::PublishVideo(const uint8_t* data, size_t size,
   }
   if (needs_metadata_) {
     if (!sequence_header_.empty()) {
+      ReportProgress("RTMP sending AVC sequence header");
       if (!SendVideoTag(sequence_header_.data(), sequence_header_.size(), 0,
                         true, true)) {
+        last_error_ = "failed to send AVC sequence header";
         Close();
         return false;
       }
+      ReportProgress("RTMP sending metadata");
       if (!SendMetadata()) {
+        last_error_ = "failed to send RTMP metadata";
         Close();
         return false;
       }
       needs_metadata_ = false;
     }
   }
+  ReportProgress("RTMP sending H.264 video frame");
   if (!SendVideoTag(data, size, timestamp_ms, keyframe, false)) {
+    last_error_ = "failed to send H.264 video frame";
     Close();
     return false;
   }
+  last_error_.clear();
   return true;
 }
 
@@ -333,6 +350,7 @@ bool RtmpPublisher::EnsureConnected() {
   const auto now = std::chrono::steady_clock::now();
   if (last_connect_attempt_.time_since_epoch().count() != 0 &&
       now - last_connect_attempt_ < std::chrono::seconds(3)) {
+    ReportProgress("RTMP reconnect backoff");
     return false;
   }
   last_connect_attempt_ = now;
@@ -340,8 +358,10 @@ bool RtmpPublisher::EnsureConnected() {
 }
 
 bool RtmpPublisher::Connect() {
+  last_error_.clear();
   Close();
 
+  ReportProgress("RTMP resolving " + host_ + ":" + std::to_string(port_));
   addrinfoW hints{};
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
@@ -349,11 +369,16 @@ bool RtmpPublisher::Connect() {
   const std::wstring wide_host(host_.begin(), host_.end());
   const std::wstring wide_port = std::to_wstring(port_);
   addrinfoW* result = nullptr;
-  if (GetAddrInfoW(wide_host.c_str(), wide_port.c_str(), &hints, &result) != 0 ||
-      result == nullptr) {
+  const int resolve_result =
+      GetAddrInfoW(wide_host.c_str(), wide_port.c_str(), &hints, &result);
+  if (resolve_result != 0 || result == nullptr) {
+    last_error_ = "RTMP host resolution failed (" +
+                  std::to_string(resolve_result) + ")";
     return false;
   }
 
+  ReportProgress("RTMP opening TCP connection to " + host_ + ":" +
+                 std::to_string(port_));
   SOCKET sock = INVALID_SOCKET;
   for (addrinfoW* entry = result; entry != nullptr; entry = entry->ai_next) {
     sock = socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
@@ -361,8 +386,22 @@ bool RtmpPublisher::Connect() {
       continue;
     }
     u_long non_blocking = 1;
-    ioctlsocket(sock, FIONBIO, &non_blocking);
-    ::connect(sock, entry->ai_addr, static_cast<int>(entry->ai_addrlen));
+    if (ioctlsocket(sock, FIONBIO, &non_blocking) == SOCKET_ERROR) {
+      closesocket(sock);
+      sock = INVALID_SOCKET;
+      continue;
+    }
+    const int connect_result =
+        ::connect(sock, entry->ai_addr, static_cast<int>(entry->ai_addrlen));
+    if (connect_result == SOCKET_ERROR) {
+      const int connect_error = WSAGetLastError();
+      if (connect_error != WSAEWOULDBLOCK &&
+          connect_error != WSAEINPROGRESS) {
+        closesocket(sock);
+        sock = INVALID_SOCKET;
+        continue;
+      }
+    }
     fd_set write_set;
     fd_set error_set;
     FD_ZERO(&write_set);
@@ -373,7 +412,13 @@ bool RtmpPublisher::Connect() {
     timeout.tv_sec = 3;
     const int selected =
         select(0, nullptr, &write_set, &error_set, &timeout);
-    if (selected > 0 && FD_ISSET(sock, &write_set)) {
+    int socket_error = 0;
+    int socket_error_length = sizeof(socket_error);
+    if (selected > 0 && FD_ISSET(sock, &write_set) &&
+        getsockopt(sock, SOL_SOCKET, SO_ERROR,
+                   reinterpret_cast<char*>(&socket_error),
+                   &socket_error_length) == 0 &&
+        socket_error == 0) {
       break;
     }
     closesocket(sock);
@@ -381,6 +426,7 @@ bool RtmpPublisher::Connect() {
   }
   FreeAddrInfoW(result);
   if (sock == INVALID_SOCKET) {
+    last_error_ = "TCP connection to RTMP server failed";
     return false;
   }
 
@@ -398,7 +444,9 @@ bool RtmpPublisher::Connect() {
              reinterpret_cast<const char*>(&send_timeout), sizeof(send_timeout));
 
   socket_ = sock;
+  ReportProgress("RTMP performing protocol handshake");
   if (!Handshake()) {
+    last_error_ = "RTMP handshake failed";
     Close();
     return false;
   }
@@ -409,11 +457,13 @@ bool RtmpPublisher::Connect() {
   chunk_size_ = kChunkSize;
   if (!SendMessage(1, 0, 0, chunk_size_payload.data(),
                    chunk_size_payload.size(), 2)) {
+    last_error_ = "failed to set RTMP chunk size";
     Close();
     return false;
   }
 
   // connect
+  ReportProgress("RTMP sending connect command");
   std::vector<uint8_t> connect_payload;
   AmfString(connect_payload, "connect");
   AmfNumber(connect_payload, 1);
@@ -429,27 +479,38 @@ bool RtmpPublisher::Connect() {
   AmfObjectEnd(connect_payload);
   if (!SendMessage(20, 0, 0, connect_payload.data(), connect_payload.size(),
                    kCommandChunkStream)) {
+    last_error_ = "failed to send RTMP connect command";
     Close();
     return false;
   }
   std::vector<double> numbers;
+  ReportProgress("RTMP waiting for connect response");
   if (!WaitFor("_result", &numbers)) {
+    if (last_error_.empty()) {
+      last_error_ = "RTMP connect command was not accepted";
+    }
     Close();
     return false;
   }
 
   // createStream
+  ReportProgress("RTMP sending createStream command");
   std::vector<uint8_t> create_stream_payload;
   AmfString(create_stream_payload, "createStream");
   AmfNumber(create_stream_payload, 2);
   AmfNull(create_stream_payload);
   if (!SendMessage(20, 0, 0, create_stream_payload.data(),
                    create_stream_payload.size(), kCommandChunkStream)) {
+    last_error_ = "failed to send RTMP createStream command";
     Close();
     return false;
   }
   numbers.clear();
+  ReportProgress("RTMP waiting for createStream response");
   if (!WaitFor("_result", &numbers)) {
+    if (last_error_.empty()) {
+      last_error_ = "RTMP createStream command was not accepted";
+    }
     Close();
     return false;
   }
@@ -461,6 +522,7 @@ bool RtmpPublisher::Connect() {
   }
 
   // publish
+  ReportProgress("RTMP sending publish command");
   std::vector<uint8_t> publish_payload;
   AmfString(publish_payload, "publish");
   AmfNumber(publish_payload, 3);
@@ -469,11 +531,19 @@ bool RtmpPublisher::Connect() {
   AmfString(publish_payload, "live");
   if (!SendMessage(20, stream_id_, 0, publish_payload.data(),
                    publish_payload.size(), kStreamChunkStream)) {
+    last_error_ = "failed to send RTMP publish command";
     Close();
     return false;
   }
   std::vector<double> publish_numbers;
-  WaitFor("NetStream.Publish.Start", &publish_numbers);
+  ReportProgress("RTMP waiting for NetStream.Publish.Start");
+  if (!WaitFor("NetStream.Publish.Start", &publish_numbers)) {
+    if (last_error_.empty()) {
+      last_error_ = "RTMP server did not confirm NetStream.Publish.Start";
+    }
+    Close();
+    return false;
+  }
 
   DWORD no_receive_timeout = 0;
   setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO,
@@ -482,7 +552,14 @@ bool RtmpPublisher::Connect() {
   connected_ = true;
   needs_metadata_ = true;
   StartReader();
+  ReportProgress("RTMP publish accepted; sending AVC configuration and video");
   return true;
+}
+
+void RtmpPublisher::ReportProgress(const std::string& message) {
+  if (progress_callback_) {
+    progress_callback_(message);
+  }
 }
 
 bool RtmpPublisher::Handshake() {
@@ -753,14 +830,52 @@ bool RtmpPublisher::ReadMessage(std::vector<uint8_t>* payload,
   }
 }
 
+void RtmpPublisher::HandleControlMessage(
+    uint8_t message_type, const std::vector<uint8_t>& payload) {
+  if (message_type == 1 && payload.size() >= 4) {
+    const uint32_t size =
+        ((static_cast<uint32_t>(payload[0]) << 24) |
+         (static_cast<uint32_t>(payload[1]) << 16) |
+         (static_cast<uint32_t>(payload[2]) << 8) | payload[3]) &
+        0x7FFFFFFF;
+    if (size > 0) {
+      incoming_chunk_size_ = size;
+      ReportProgress("RTMP server set incoming chunk size to " +
+                     std::to_string(size));
+    }
+  } else if (message_type == 5 && payload.size() >= 4) {
+    ack_window_ = (static_cast<uint32_t>(payload[0]) << 24) |
+                  (static_cast<uint32_t>(payload[1]) << 16) |
+                  (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
+  }
+}
+
 bool RtmpPublisher::WaitFor(const std::string& expected,
                             std::vector<double>* numbers) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
   for (int attempt = 0; attempt < 32; ++attempt) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      last_error_ = "timed out waiting for RTMP " + expected;
+      return false;
+    }
     std::vector<uint8_t> payload;
     uint8_t type = 0;
     uint32_t stream = 0;
     if (!ReadMessage(&payload, &type, &stream)) {
+      last_error_ = "failed while waiting for RTMP " + expected +
+                    " (Winsock " + std::to_string(WSAGetLastError()) + ")";
       return false;
+    }
+    HandleControlMessage(type, payload);
+    if (type != 20 && type != 17) {
+      continue;
+    }
+    if (type == 17) {
+      if (payload.empty() || payload.front() != 0) {
+        continue;
+      }
+      payload.erase(payload.begin());
     }
     std::vector<std::string> strings;
     std::vector<double> found;
@@ -771,7 +886,17 @@ bool RtmpPublisher::WaitFor(const std::string& expected,
     if (ContainsString(strings, expected)) {
       return true;
     }
+    if (ContainsString(strings, "_error")) {
+      last_error_ = "RTMP server returned _error while waiting for " +
+                    expected;
+      if (strings.size() > 2) {
+        last_error_ += ": " + strings.back();
+      }
+      return false;
+    }
   }
+  last_error_ = "received too many RTMP messages while waiting for " +
+                expected;
   return false;
 }
 
@@ -800,19 +925,7 @@ void RtmpPublisher::ReaderLoop() {
     if (!ReadMessage(&payload, &type, &stream)) {
       break;
     }
-    if (type == 1 && payload.size() >= 4) {
-      const uint32_t size = (static_cast<uint32_t>(payload[0]) << 24) |
-                            (static_cast<uint32_t>(payload[1]) << 16) |
-                            (static_cast<uint32_t>(payload[2]) << 8) |
-                            payload[3];
-      if (size > 0) {
-        incoming_chunk_size_ = size;
-      }
-    } else if (type == 5 && payload.size() >= 4) {
-      ack_window_ = (static_cast<uint32_t>(payload[0]) << 24) |
-                    (static_cast<uint32_t>(payload[1]) << 16) |
-                    (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
-    }
+    HandleControlMessage(type, payload);
     if (ack_window_ > 0 && bytes_received_ - last_ack_sent_ >= ack_window_) {
       SendAcknowledgement();
     }

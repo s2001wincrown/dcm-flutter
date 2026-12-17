@@ -14,10 +14,13 @@
 #include <flutter/standard_method_codec.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,11 +55,13 @@ class CaptureWorker {
   CaptureWorker(const CaptureWorker&) = delete;
   CaptureWorker& operator=(const CaptureWorker&) = delete;
 
-  void Start();
+  bool Start(std::string* error);
   void Stop();
 
  private:
   void Run();
+  void SignalStartup(bool success, const std::string& error = {});
+  void UpdateStartupProgress(const std::string& message);
   bool ResolveSourceRect(RECT* source) const;
 
   ScreenCapturePlugin* plugin_ = nullptr;
@@ -64,6 +69,11 @@ class CaptureWorker {
   int preview_fps_ = 10;
   std::thread thread_;
   std::atomic<bool> running_{false};
+  std::mutex startup_mutex_;
+  std::condition_variable startup_condition_;
+  bool startup_complete_ = false;
+  bool startup_success_ = false;
+  std::string startup_error_;
 };
 
 class ScreenCapturePlugin : public flutter::Plugin {
@@ -90,9 +100,17 @@ class ScreenCapturePlugin : public flutter::Plugin {
   void DetachPreviewSink();
 
  private:
+  struct PreviewEvent {
+    int index;
+    int width;
+    int height;
+    std::vector<uint8_t> jpeg;
+  };
+
   using MethodResult =
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>;
 
+  void DispatchPreviewEvents();
   void HandleMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
       MethodResult result);
@@ -102,8 +120,13 @@ class ScreenCapturePlugin : public flutter::Plugin {
 
   flutter::PluginRegistrarWindows* registrar_ = nullptr;
   FlutterDesktopMessengerRef messenger_ref_ = nullptr;
+  HWND preview_view_ = nullptr;
+  int preview_window_proc_delegate_id_ = 0;
   std::mutex sink_mutex_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> preview_sink_;
+  std::mutex preview_queue_mutex_;
+  std::deque<PreviewEvent> preview_queue_;
+  std::atomic<bool> preview_post_failure_logged_{false};
   std::mutex encode_mutex_;
   std::mutex preview_params_mutex_;
   struct PreviewParams {

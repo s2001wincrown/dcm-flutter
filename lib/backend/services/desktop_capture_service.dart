@@ -103,12 +103,25 @@ class DesktopCaptureService {
   static const MethodChannel _channel = MethodChannel('dcm/desktop_capture');
   static const EventChannel _previewChannel =
       EventChannel('dcm/desktop_capture/preview');
+  static const EventChannel _statusChannel =
+      EventChannel('dcm/desktop_capture/status');
+
+  static const int _initialRestartDelaySeconds = 3;
+  static const int _maxRestartDelaySeconds = 48;
 
   final MjpegPreviewServer previewServer = MjpegPreviewServer();
 
   StreamSubscription<dynamic>? _previewSubscription;
+  StreamSubscription<dynamic>? _statusSubscription;
+  Timer? _restartTimer;
+  int _restartAttempt = 0;
+  int _operationGeneration = 0;
   bool _running = false;
   bool _starting = false;
+  bool _previewFrameLogged = false;
+  bool _previewStreamFailedDuringStart = false;
+  String? _authorizationRequiredDuringStart;
+  String? _restartableFailureDuringStart;
 
   bool get isRunning => _running;
 
@@ -119,8 +132,30 @@ class DesktopCaptureService {
   /// 按 dcm.dat 的 Global Setting 配置启动采集。重复调用会先停止再重启。
   Future<void> startFromSettings() async {
     if (!isSupported) return;
+    if (AppGlobal.captureEnable == 0 ||
+        (AppGlobal.captureRtmpEnable == 0 &&
+            AppGlobal.capturePreviewEnable == 0)) {
+      _operationGeneration++;
+      _cancelRestart(resetAttempts: true);
+      await _stopInternal();
+      return;
+    }
+    if (_starting) {
+      logW('DesktopCapture - start ignored, initialization in progress');
+      return;
+    }
+    _cancelRestart(resetAttempts: true);
+    final generation = ++_operationGeneration;
+    await _startFromSettings(generation);
+  }
+
+  Future<void> _startFromSettings(
+    int generation, {
+    bool automaticRetry = false,
+  }) async {
+    if (!isSupported || generation != _operationGeneration) return;
     if (AppGlobal.captureEnable == 0) {
-      await stop();
+      await _stopInternal();
       return;
     }
     if (_starting) {
@@ -128,58 +163,103 @@ class DesktopCaptureService {
       return;
     }
     _starting = true;
+    String? retryReason;
     try {
       final rtmpEnabled = AppGlobal.captureRtmpEnable != 0;
       final previewEnabled = AppGlobal.capturePreviewEnable != 0;
       if (!rtmpEnabled && !previewEnabled) {
         logW('DesktopCapture - RTMP push and MJPEG preview are both disabled');
-        await stop();
+        await _stopInternal();
         return;
       }
       final tasks = await _buildTasks(rtmpEnabled: rtmpEnabled);
+      if (generation != _operationGeneration) return;
       if (tasks.isEmpty) {
         logW('DesktopCapture - no capture task configured');
-        await stop();
+        await _stopInternal();
         return;
       }
-      await _stopInternal();
+      await _cleanupDartState();
+      if (generation != _operationGeneration) return;
+      _previewStreamFailedDuringStart = false;
+      _authorizationRequiredDuringStart = null;
+      _restartableFailureDuringStart = null;
+      _listenCaptureStatus();
 
       if (previewEnabled) {
         previewServer.onStreamParams = _applyStreamParams;
         previewServer.start(captureCount: tasks.length);
+        _listenPreview();
+      } else {
+        previewServer.onStreamParams = null;
       }
-
-      _listenPreview();
 
       for (final task in tasks) {
         logI('DesktopCapture - task: $task');
       }
       final started = await _channel.invokeMethod<bool>('start', {
         'tasks': tasks.map((task) => task.toMap()).toList(growable: false),
+        'automaticRetry': automaticRetry,
         'previewFps':
             previewEnabled ? _positive(AppGlobal.capturePreviewFps, 15) : 0,
         'previewWidth': _positive(AppGlobal.capturePreviewWidth, 640),
         'previewHeight': _positive(AppGlobal.capturePreviewHeight, 360),
-        'previewQuality':
-            _clamp(AppGlobal.capturePreviewQuality, 10, 95, 70),
+        'previewQuality': _clamp(AppGlobal.capturePreviewQuality, 10, 95, 70),
       });
+      if (generation != _operationGeneration) {
+        await _stopInternal();
+        return;
+      }
+      if (_authorizationRequiredDuringStart != null) {
+        logW('DesktopCapture - interrupted during startup: '
+            '$_authorizationRequiredDuringStart; waiting for manual restart');
+        await _cleanupDartState();
+        return;
+      }
+      if (_restartableFailureDuringStart != null) {
+        retryReason = _restartableFailureDuringStart;
+        await _cleanupDartState();
+        return;
+      }
+      if (_previewStreamFailedDuringStart) {
+        retryReason = 'preview stream failed during startup';
+        await _cleanupDartState();
+        return;
+      }
       _running = started ?? false;
       logI('DesktopCapture - started: $_running, tasks: ${tasks.length}, '
           'rtmp: $rtmpEnabled, preview: $previewEnabled');
+      if (_running) {
+        _restartAttempt = 0;
+      } else {
+        await _cleanupDartState();
+        retryReason = 'native start returned false';
+      }
     } on MissingPluginException {
       logW('DesktopCapture - native channel is not implemented on this build');
+      await _cleanupDartState();
+    } on PlatformException catch (error, stack) {
+      logE('DesktopCapture - start failed: $error', error, stack);
+      await _cleanupDartState();
+      if (!_requiresUserAuthorization(error.code)) {
+        retryReason = 'start failed (${error.code})';
+      }
     } on Object catch (error, stack) {
       logE('DesktopCapture - start failed: $error', error, stack);
-      await _stopInternal();
+      await _cleanupDartState();
+      if (error is Error) rethrow;
+      retryReason = 'start failed';
     } finally {
       _starting = false;
+      if (retryReason != null && generation == _operationGeneration) {
+        _scheduleRestart(generation, retryReason);
+      }
     }
   }
 
   Future<void> stop() async {
-    if (!_running && !previewServer.isRunning && _previewSubscription == null) {
-      return;
-    }
+    _operationGeneration++;
+    _cancelRestart(resetAttempts: true);
     await _stopInternal();
   }
 
@@ -191,10 +271,54 @@ class DesktopCaptureService {
     } on Object catch (error, stack) {
       logE('DesktopCapture - stop failed: $error', error, stack);
     }
+    await _cleanupDartState();
+    _running = false;
+  }
+
+  Future<void> _cleanupDartState() async {
     await _previewSubscription?.cancel();
     _previewSubscription = null;
+    await _statusSubscription?.cancel();
+    _statusSubscription = null;
     previewServer.stop();
+    previewServer.onStreamParams = null;
     _running = false;
+  }
+
+  bool _requiresUserAuthorization(String code) =>
+      code == 'permission_denied' ||
+      code == 'authorization_required' ||
+      code == 'activity_unavailable' ||
+      code == 'permission_request_failed';
+
+  void _scheduleRestart(int generation, String reason) {
+    if (_restartTimer != null ||
+        generation != _operationGeneration ||
+        AppGlobal.captureEnable == 0 ||
+        (AppGlobal.captureRtmpEnable == 0 &&
+            AppGlobal.capturePreviewEnable == 0)) {
+      return;
+    }
+    final exponent = _restartAttempt < 4 ? _restartAttempt : 4;
+    final delaySeconds = _initialRestartDelaySeconds * (1 << exponent);
+    _restartAttempt++;
+    final delay = Duration(
+      seconds: delaySeconds > _maxRestartDelaySeconds
+          ? _maxRestartDelaySeconds
+          : delaySeconds,
+    );
+    logW('DesktopCapture - $reason; retrying in ${delay.inSeconds}s '
+        '(attempt $_restartAttempt)');
+    _restartTimer = Timer(delay, () {
+      _restartTimer = null;
+      unawaited(_startFromSettings(generation, automaticRetry: true));
+    });
+  }
+
+  void _cancelRestart({required bool resetAttempts}) {
+    _restartTimer?.cancel();
+    _restartTimer = null;
+    if (resetAttempts) _restartAttempt = 0;
   }
 
   /// 枚举可采集的显示器，仅用于日志与诊断。
@@ -222,16 +346,66 @@ class DesktopCaptureService {
 
   void _listenPreview() {
     _previewSubscription?.cancel();
+    _previewFrameLogged = false;
     _previewSubscription = _previewChannel.receiveBroadcastStream().listen(
       (event) {
         if (event is! Map) return;
         final index = (event['index'] as num?)?.toInt() ?? 0;
         final jpeg = event['jpeg'];
         if (jpeg is! Uint8List) return;
+        if (!_previewFrameLogged) {
+          logI('DesktopCapture - first preview frame received: capture $index, '
+              '${jpeg.length} bytes');
+          _previewFrameLogged = true;
+        }
         previewServer.publish(index, jpeg);
       },
       onError: (Object error, StackTrace stack) {
         logE('DesktopCapture - preview stream error: $error', error, stack);
+        if (_starting) {
+          _previewStreamFailedDuringStart = true;
+          return;
+        }
+        if (!_running) return;
+        final generation = _operationGeneration;
+        _running = false;
+        unawaited(_cleanupDartState());
+        _scheduleRestart(generation, 'preview stream error');
+      },
+    );
+  }
+
+  void _listenCaptureStatus() {
+    if (!PlatformUtils.isAndroid) return;
+    _statusSubscription = _statusChannel.receiveBroadcastStream().listen(
+      (event) {
+        if (event is! Map) return;
+        final state = event['state']?.toString();
+        final reason = event['reason']?.toString() ?? 'native capture stopped';
+        if (state == 'authorization_required') {
+          if (_starting) {
+            _authorizationRequiredDuringStart = reason;
+            return;
+          }
+          _operationGeneration++;
+          _cancelRestart(resetAttempts: true);
+          _running = false;
+          logW('DesktopCapture - $reason; waiting for manual restart');
+          unawaited(_cleanupDartState());
+        } else if (state == 'restartable_failure') {
+          if (_starting) {
+            _restartableFailureDuringStart = reason;
+            return;
+          }
+          final generation = _operationGeneration;
+          _running = false;
+          logE('DesktopCapture - $reason');
+          unawaited(_cleanupDartState());
+          _scheduleRestart(generation, reason);
+        }
+      },
+      onError: (Object error, StackTrace stack) {
+        logE('DesktopCapture - status stream error: $error', error, stack);
       },
     );
   }
@@ -262,7 +436,8 @@ class DesktopCaptureService {
   /// - `0,1`：分别为 displayId 0 和 1 各启动一路采集。
   ///
   /// RTMP 命名：多路时追加 `_0{displayId}`（不足两位补 0），单路时不加后缀。
-  Future<List<DesktopCaptureTask>> _buildTasks({required bool rtmpEnabled}) async {
+  Future<List<DesktopCaptureTask>> _buildTasks(
+      {required bool rtmpEnabled}) async {
     final monitorIds = parseMonitorIds(AppGlobal.captureMonitor);
     if (monitorIds.isEmpty) return const [];
     final displayIds = await _resolveDisplayIds(monitorIds);
@@ -284,9 +459,7 @@ class DesktopCaptureService {
         displayId: displayId,
         allDisplays: false,
         rect: rect,
-        rtmpUrl: rtmpEnabled
-            ? _buildRtmpUrl(displayId, multi: multi)
-            : '',
+        rtmpUrl: rtmpEnabled ? _buildRtmpUrl(displayId, multi: multi) : '',
         bitrate: bitrate,
         fps: fps,
         gop: gop,
@@ -301,9 +474,8 @@ class DesktopCaptureService {
   Future<List<int>> _resolveDisplayIds(List<int> monitorIds) async {
     if (monitorIds.length == 1 && monitorIds.first < 0) {
       final displays = await listDisplays();
-      final ids = displays
-          .map((display) => display.displayId)
-          .toList(growable: false);
+      final ids =
+          displays.map((display) => display.displayId).toList(growable: false);
       if (ids.isEmpty) {
         logW('DesktopCapture - monitor=-1 resolved no display, fallback to 0');
         return const [0];

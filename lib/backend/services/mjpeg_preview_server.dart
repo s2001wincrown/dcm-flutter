@@ -58,6 +58,9 @@ class MjpegPreviewServer {
 
   /// 广播一帧 JPEG。[index] 为采集序号（0 开始）。
   void publish(int index, Uint8List jpeg) {
+    if (!isRunning || index < 0 || index >= _captureCount || jpeg.isEmpty) {
+      return;
+    }
     _latest[index] = jpeg;
     final subscribers = _clients[index];
     if (subscribers == null || subscribers.isEmpty) return;
@@ -155,7 +158,8 @@ img{display:block;margin:0 auto;max-width:100%;height:auto}
             : 'No such capture. Configured captures: $_captureCount.');
   }
 
-  Future<void> _writeText(HttpResponse response, int status, String body) async {
+  Future<void> _writeText(
+      HttpResponse response, int status, String body) async {
     response
       ..statusCode = status
       ..headers.contentType = ContentType.text;
@@ -185,8 +189,8 @@ img{display:block;margin:0 auto;max-width:100%;height:auto}
     final response = request.response
       ..statusCode = HttpStatus.ok
       ..bufferOutput = false
-      ..headers.set(
-          'Content-Type', 'multipart/x-mixed-replace; boundary=$boundary')
+      ..headers
+          .set('Content-Type', 'multipart/x-mixed-replace; boundary=$boundary')
       ..headers.set(HttpHeaders.cacheControlHeader, 'no-store')
       ..headers.set('Pragma', 'no-cache')
       ..headers.set('Connection', 'close');
@@ -233,8 +237,7 @@ class _StreamParams {
             _int(query['height'], MjpegPreviewServer.defaultHeight, 16, 4096),
         quality:
             _int(query['quality'], MjpegPreviewServer.defaultQuality, 10, 95),
-        maxFps:
-            _int(query['max_fps'], MjpegPreviewServer.defaultMaxFps, 1, 60),
+        maxFps: _int(query['max_fps'], MjpegPreviewServer.defaultMaxFps, 1, 60),
       );
 
   /// 编码参数是否一致（max_fps 只影响本客户端，无需重新配置原生）。

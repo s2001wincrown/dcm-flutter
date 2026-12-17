@@ -44,6 +44,11 @@ class ContentSyncBackgroundService {
     return true;
   }
 
+  Future<void> reinitialize() async {
+    _started = false;
+    init();
+  }
+
   Future<void> init() async {
     if (_started) {
       return;
@@ -191,7 +196,8 @@ class ContentSyncBackgroundService {
                     ..fromId = ''
                     ..candidate = map['candidate']?.toString() ?? ''
                     ..sdpMid = map['sdpMid']?.toString() ?? ''
-                    ..sdpMLineIndex = (map['sdpMLineIndex'] as num?)?.toInt() ?? 0,
+                    ..sdpMLineIndex =
+                        (map['sdpMLineIndex'] as num?)?.toInt() ?? 0,
                 );
                 break;
               default:

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include <codecapi.h>
@@ -41,6 +42,7 @@ class H264Encoder {
   }
   int width() const { return width_; }
   int height() const { return height_; }
+  const std::string& last_error() const { return last_error_; }
   void Close();
 
  private:
@@ -52,6 +54,7 @@ class H264Encoder {
   Microsoft::WRL::ComPtr<IMFTransform> transform_;
   Microsoft::WRL::ComPtr<ICodecAPI> codec_api_;
   std::vector<uint8_t> sequence_header_;
+  std::string last_error_;
   FrameCallback frame_callback_;
   int width_ = 0;
   int height_ = 0;

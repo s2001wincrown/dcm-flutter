@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +29,7 @@ namespace {
 
 constexpr int kMaxPreviewWidth = 960;
 constexpr int kMinEncodeSize = 32;
+constexpr UINT kPreviewMessage = WM_APP + 0x4D1;
 
 void LogLine(const std::string& message) {
   OutputDebugStringA("[DesktopCapture] ");
@@ -449,18 +452,80 @@ CaptureWorker::CaptureWorker(ScreenCapturePlugin* plugin, const Config& config,
 
 CaptureWorker::~CaptureWorker() { Stop(); }
 
-void CaptureWorker::Start() {
+bool CaptureWorker::Start(std::string* error) {
   if (running_) {
-    return;
+    return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    startup_complete_ = false;
+    startup_success_ = false;
+    startup_error_.clear();
   }
   running_ = true;
-  thread_ = std::thread([this]() { Run(); });
+  try {
+    thread_ = std::thread([this]() { Run(); });
+  } catch (const std::exception& exception) {
+    running_ = false;
+    const std::string message =
+        std::string("failed to create capture worker thread: ") +
+        exception.what();
+    SignalStartup(false, message);
+    LogLine("capture " + std::to_string(config_.index) +
+            ": failed to create worker thread: " + exception.what());
+    if (error != nullptr) {
+      *error = message;
+    }
+    return false;
+  }
+
+  std::unique_lock<std::mutex> lock(startup_mutex_);
+  const bool completed = startup_condition_.wait_for(
+      lock, std::chrono::seconds(30), [this]() { return startup_complete_; });
+  const bool success = completed && startup_success_;
+  if (!success && error != nullptr) {
+    if (completed) {
+      *error = startup_error_;
+    } else {
+      *error = config_.rtmp_url.empty()
+                   ? "capture worker startup timed out"
+                   : "timed out waiting for the first RTMP video packet";
+      if (!startup_error_.empty()) {
+        *error += ": " + startup_error_;
+      }
+    }
+  }
+  lock.unlock();
+  if (!success) {
+    Stop();
+  }
+  return success;
 }
 
 void CaptureWorker::Stop() {
   running_ = false;
   if (thread_.joinable()) {
     thread_.join();
+  }
+}
+
+void CaptureWorker::SignalStartup(bool success, const std::string& error) {
+  {
+    std::lock_guard<std::mutex> lock(startup_mutex_);
+    if (startup_complete_) {
+      return;
+    }
+    startup_success_ = success;
+    startup_error_ = error;
+    startup_complete_ = true;
+  }
+  startup_condition_.notify_all();
+}
+
+void CaptureWorker::UpdateStartupProgress(const std::string& message) {
+  std::lock_guard<std::mutex> lock(startup_mutex_);
+  if (!startup_complete_) {
+    startup_error_ = message;
   }
 }
 
@@ -507,6 +572,11 @@ bool CaptureWorker::ResolveSourceRect(RECT* source) const {
 }
 
 void CaptureWorker::Run() {
+  if (config_.rtmp_url.empty() && preview_fps_ <= 0) {
+    SignalStartup(false, "RTMP and preview are both disabled");
+    return;
+  }
+
   ComInitializer com_initializer;
 
   RECT source = {};
@@ -514,6 +584,8 @@ void CaptureWorker::Run() {
     LogLine("capture " + std::to_string(config_.index) +
             ": no matching display for displayId " +
             std::to_string(config_.display_id));
+    SignalStartup(false, "no matching display for displayId " +
+                             std::to_string(config_.display_id));
     return;
   }
 
@@ -527,6 +599,9 @@ void CaptureWorker::Run() {
     LogLine("capture " + std::to_string(config_.index) +
             ": invalid capture size " + std::to_string(out_width) + "x" +
             std::to_string(out_height));
+    SignalStartup(false, "invalid capture size " +
+                             std::to_string(out_width) + "x" +
+                             std::to_string(out_height));
     return;
   }
 
@@ -544,6 +619,7 @@ void CaptureWorker::Run() {
                           preview_height)) {
     LogLine("capture " + std::to_string(config_.index) +
             ": failed to initialize GDI capture");
+    SignalStartup(false, "failed to initialize GDI capture resources");
     return;
   }
 
@@ -553,36 +629,161 @@ void CaptureWorker::Run() {
   H264Encoder encoder;
   RtmpPublisher publisher;
   bool encoding = false;
+  struct PendingVideoFrame {
+    std::vector<uint8_t> avcc;
+    std::vector<uint8_t> sequence_header;
+    uint32_t timestamp = 0;
+    bool keyframe = false;
+  };
+  std::mutex publish_mutex;
+  std::condition_variable publish_condition;
+  std::deque<PendingVideoFrame> publish_queue;
+  bool publish_running = false;
+  std::thread publish_thread;
+  bool waiting_for_keyframe = false;
+  bool first_encoded_frame_logged = false;
+  int64_t encoded_frame_count = 0;
+  auto last_encoder_warning = std::chrono::steady_clock::time_point{};
   if (!config_.rtmp_url.empty()) {
     publisher.Configure(config_.rtmp_url, out_width, out_height, fps);
+    if (!publisher.configured()) {
+      LogLine("capture " + std::to_string(config_.index) +
+              ": invalid RTMP URL " + config_.rtmp_url);
+      SignalStartup(false, "invalid RTMP URL");
+      return;
+    }
+    publisher.SetProgressCallback(
+        [this](const std::string& message) { UpdateStartupProgress(message); });
     encoding = encoder.Initialize(out_width, out_height, fps, config_.bitrate,
                                  gop);
-    if (encoding) {
-      publisher.SetSequenceHeader(encoder.sequence_header());
-      if (!encoder.has_sequence_header()) {
-        LogLine("capture " + std::to_string(config_.index) +
-                ": H.264 sequence header unavailable");
-      }
-      H264Encoder* encoder_pointer = &encoder;
-      encoder.set_frame_callback(
-          [encoder_pointer, &publisher](const std::vector<uint8_t>& avcc,
-                                        uint32_t timestamp, bool keyframe) {
-            if (keyframe) {
-              publisher.SetSequenceHeader(encoder_pointer->sequence_header());
-            }
-            publisher.PublishVideo(avcc.data(), avcc.size(), timestamp,
-                                   keyframe);
-          });
-    } else {
+    if (!encoding) {
       LogLine("capture " + std::to_string(config_.index) +
-              ": Media Foundation H.264 encoder unavailable, preview only");
+              ": Media Foundation H.264 encoder initialization failed");
+      SignalStartup(false, encoder.last_error());
+      return;
     }
+    publisher.SetSequenceHeader(encoder.sequence_header());
+    if (!encoder.has_sequence_header()) {
+      LogLine("capture " + std::to_string(config_.index) +
+              ": H.264 sequence header pending first encoded frame");
+    }
+    H264Encoder* encoder_pointer = &encoder;
+    publish_running = true;
+    try {
+      publish_thread = std::thread([&]() {
+        auto last_publish_warning = std::chrono::steady_clock::time_point{};
+        bool publish_started_logged = false;
+        std::string last_publish_error;
+        for (;;) {
+          PendingVideoFrame frame;
+          {
+            std::unique_lock<std::mutex> lock(publish_mutex);
+            publish_condition.wait(lock, [&]() {
+              return !publish_running || !publish_queue.empty();
+            });
+            if (!publish_running && publish_queue.empty()) {
+              return;
+            }
+            frame = std::move(publish_queue.front());
+            publish_queue.pop_front();
+          }
+          UpdateStartupProgress("RTMP publisher dequeued an H.264 frame");
+          if (!frame.sequence_header.empty()) {
+            publisher.SetSequenceHeader(frame.sequence_header);
+          }
+          if (publisher.PublishVideo(frame.avcc.data(), frame.avcc.size(),
+                                     frame.timestamp, frame.keyframe)) {
+            if (!publish_started_logged) {
+              LogLine("capture " + std::to_string(config_.index) +
+                      ": RTMP publish sent first video packet");
+              publish_started_logged = true;
+              SignalStartup(true);
+            }
+          } else {
+            const auto now = std::chrono::steady_clock::now();
+            const std::string error = publisher.last_error();
+            UpdateStartupProgress(error.empty()
+                                      ? "RTMP publish is still unavailable"
+                                      : "RTMP publish: " + error);
+            if (error != last_publish_error ||
+                last_publish_warning.time_since_epoch().count() == 0 ||
+                now - last_publish_warning >= std::chrono::seconds(5)) {
+              LogLine("capture " + std::to_string(config_.index) +
+                      ": RTMP publish unavailable; retrying" +
+                      (error.empty() ? std::string() : ": " + error));
+              last_publish_warning = now;
+              last_publish_error = error;
+              publish_started_logged = false;
+            }
+          }
+        }
+      });
+    } catch (const std::exception& exception) {
+      publish_running = false;
+      LogLine("capture " + std::to_string(config_.index) +
+              ": failed to create RTMP worker: " + exception.what());
+      SignalStartup(false, std::string("failed to create RTMP worker: ") +
+                               exception.what());
+      return;
+    }
+
+    encoder.set_frame_callback(
+        [this, encoder_pointer, &publish_mutex, &publish_condition,
+         &publish_queue, &waiting_for_keyframe, &first_encoded_frame_logged,
+         &encoded_frame_count](const std::vector<uint8_t>& avcc,
+                               uint32_t timestamp, bool keyframe) {
+          constexpr size_t kMaxQueuedFrames = 8;
+          ++encoded_frame_count;
+          if (!first_encoded_frame_logged) {
+            LogLine("capture " + std::to_string(config_.index) +
+                    ": H.264 encoder produced first frame (bytes " +
+                    std::to_string(avcc.size()) + ", keyframe " +
+                    (keyframe ? "yes" : "no") + ", AVC config bytes " +
+                    std::to_string(encoder_pointer->sequence_header().size()) +
+                    ")");
+            first_encoded_frame_logged = true;
+          }
+          PendingVideoFrame frame;
+          frame.avcc = avcc;
+          frame.timestamp = timestamp;
+          frame.keyframe = keyframe;
+          bool first_frame_queued = false;
+          if (keyframe) {
+            frame.sequence_header = encoder_pointer->sequence_header();
+          }
+          {
+            std::lock_guard<std::mutex> lock(publish_mutex);
+            if (publish_queue.size() >= kMaxQueuedFrames) {
+              publish_queue.clear();
+              waiting_for_keyframe = true;
+            }
+            if (waiting_for_keyframe && !keyframe) {
+              return;
+            }
+            if (keyframe) {
+              waiting_for_keyframe = false;
+            }
+            publish_queue.push_back(std::move(frame));
+            first_frame_queued = encoded_frame_count == 1;
+          }
+          if (first_frame_queued) {
+            UpdateStartupProgress("first H.264 output frame queued for RTMP");
+          }
+          publish_condition.notify_one();
+        });
   }
 
+  if (config_.rtmp_url.empty()) {
+    SignalStartup(true);
+  }
   LogLine("capture " + std::to_string(config_.index) + ": " +
           std::to_string(out_width) + "x" + std::to_string(out_height) + "@" +
           std::to_string(fps) + " source " + std::to_string(source_width) + "x" +
-          std::to_string(source_height) + " url " + config_.rtmp_url);
+          std::to_string(source_height) +
+          (config_.rtmp_url.empty()
+               ? std::string(" capture ready")
+               : std::string(" capture ready; waiting for RTMP video send")) +
+          " url " + config_.rtmp_url);
 
   const auto frame_interval =
       std::chrono::microseconds(1000000 / (fps > 0 ? fps : 25));
@@ -637,9 +838,37 @@ void CaptureWorker::Run() {
     if (encoding) {
       BgraToNv12(capture.bits(), out_width, out_height, nv12.data());
       const bool key_frame = frame_index == 0 || frame_index % gop == 0;
+      bool encoded = false;
       {
         std::lock_guard<std::mutex> lock(plugin_->encode_mutex());
-        encoder.Encode(nv12.data(), timestamp_ms, key_frame);
+        encoded = encoder.Encode(nv12.data(), timestamp_ms, key_frame);
+      }
+      if (!encoded) {
+        const auto warning_time = std::chrono::steady_clock::now();
+        if (last_encoder_warning.time_since_epoch().count() == 0 ||
+            warning_time - last_encoder_warning >= std::chrono::seconds(5)) {
+          const std::string error = encoder.last_error();
+          UpdateStartupProgress(error.empty()
+                                    ? "H.264 encoder failed"
+                                    : "H.264 encoder: " + error);
+          LogLine("capture " + std::to_string(config_.index) +
+                  ": H.264 encoder failed" +
+                  (error.empty() ? std::string() : ": " + error));
+          last_encoder_warning = warning_time;
+        }
+      } else if (encoded_frame_count == 0) {
+        const auto warning_time = std::chrono::steady_clock::now();
+        if (last_encoder_warning.time_since_epoch().count() == 0 ||
+            warning_time - last_encoder_warning >= std::chrono::seconds(5)) {
+          const std::string error = encoder.last_error();
+          UpdateStartupProgress(error.empty()
+                                    ? "waiting for first H.264 output frame"
+                                    : "H.264 encoder: " + error);
+          LogLine("capture " + std::to_string(config_.index) +
+                  ": waiting for first H.264 output frame" +
+                  (error.empty() ? std::string() : ": " + error));
+          last_encoder_warning = warning_time;
+        }
       }
     }
 
@@ -652,6 +881,16 @@ void CaptureWorker::Run() {
       next_frame = after;
     }
     std::this_thread::sleep_until(next_frame);
+  }
+
+  if (publish_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(publish_mutex);
+      publish_running = false;
+      publish_queue.clear();
+    }
+    publish_condition.notify_one();
+    publish_thread.join();
   }
 
   LogLine("capture " + std::to_string(config_.index) + ": stopped");
@@ -717,10 +956,30 @@ ScreenCapturePlugin::ScreenCapturePlugin(
   if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) {
     media_foundation_ready_ = true;
   }
+  if (registrar_ != nullptr) {
+    if (flutter::FlutterView* view = registrar_->GetView()) {
+      preview_view_ = view->GetNativeWindow();
+    }
+    preview_window_proc_delegate_id_ =
+        registrar_->RegisterTopLevelWindowProcDelegate(
+            [this](HWND, UINT message, WPARAM, LPARAM)
+                -> std::optional<LRESULT> {
+              if (message != kPreviewMessage) {
+                return std::nullopt;
+              }
+              DispatchPreviewEvents();
+              return 0;
+            });
+  }
 }
 
 ScreenCapturePlugin::~ScreenCapturePlugin() {
   StopWorkers();
+  if (registrar_ != nullptr && preview_window_proc_delegate_id_ != 0) {
+    registrar_->UnregisterTopLevelWindowProcDelegate(
+        preview_window_proc_delegate_id_);
+    preview_window_proc_delegate_id_ = 0;
+  }
   DetachPreviewSink();
   if (media_foundation_ready_) {
     MFShutdown();
@@ -750,24 +1009,75 @@ void ScreenCapturePlugin::DetachPreviewSink() {
 
 void ScreenCapturePlugin::EmitPreview(int index, int width, int height,
                                       const std::vector<uint8_t>& jpeg) {
-  std::lock_guard<std::mutex> lock(sink_mutex_);
-  if (!preview_sink_ || jpeg.empty()) {
+  if (jpeg.empty() || preview_view_ == nullptr) {
     return;
   }
-  // CaptureWorker 在独立线程里调用本函数，必须用 MessengerLock 保护
-  // EventSink，否则 FlutterEngine 关闭或切换时会发生 use-after-free。
-  FlutterDesktopMessengerLock(messenger_ref_);
-  if (!FlutterDesktopMessengerIsAvailable(messenger_ref_)) {
+  {
+    std::lock_guard<std::mutex> sink_lock(sink_mutex_);
+    if (!preview_sink_) {
+      return;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> queue_lock(preview_queue_mutex_);
+    constexpr size_t kMaxPendingPreviewEvents = 2;
+    if (preview_queue_.size() >= kMaxPendingPreviewEvents) {
+      preview_queue_.pop_front();
+    }
+    preview_queue_.push_back({index, width, height, jpeg});
+  }
+  const HWND dispatch_window = GetAncestor(preview_view_, GA_ROOT);
+  if (dispatch_window == nullptr) {
+    {
+      std::lock_guard<std::mutex> queue_lock(preview_queue_mutex_);
+      preview_queue_.clear();
+    }
+    if (!preview_post_failure_logged_.exchange(true)) {
+      LogLine("preview event dispatch failed: root window is unavailable");
+    }
+    return;
+  }
+  if (!PostMessage(dispatch_window, kPreviewMessage, 0, 0)) {
+    {
+      std::lock_guard<std::mutex> queue_lock(preview_queue_mutex_);
+      preview_queue_.clear();
+    }
+    if (!preview_post_failure_logged_.exchange(true)) {
+      LogLine("preview event dispatch failed: PostMessage error " +
+              std::to_string(GetLastError()));
+    }
+    return;
+  }
+}
+
+void ScreenCapturePlugin::DispatchPreviewEvents() {
+  std::deque<PreviewEvent> events;
+  {
+    std::lock_guard<std::mutex> queue_lock(preview_queue_mutex_);
+    events.swap(preview_queue_);
+  }
+  for (auto& preview : events) {
+    std::lock_guard<std::mutex> sink_lock(sink_mutex_);
+    if (!preview_sink_) {
+      continue;
+    }
+    FlutterDesktopMessengerLock(messenger_ref_);
+    if (!FlutterDesktopMessengerIsAvailable(messenger_ref_)) {
+      FlutterDesktopMessengerUnlock(messenger_ref_);
+      continue;
+    }
+    flutter::EncodableMap event;
+    event[flutter::EncodableValue("index")] =
+        flutter::EncodableValue(preview.index);
+    event[flutter::EncodableValue("width")] =
+        flutter::EncodableValue(preview.width);
+    event[flutter::EncodableValue("height")] =
+        flutter::EncodableValue(preview.height);
+    event[flutter::EncodableValue("jpeg")] =
+        flutter::EncodableValue(std::move(preview.jpeg));
+    preview_sink_->Success(flutter::EncodableValue(event));
     FlutterDesktopMessengerUnlock(messenger_ref_);
-    return;
   }
-  flutter::EncodableMap event;
-  event[flutter::EncodableValue("index")] = flutter::EncodableValue(index);
-  event[flutter::EncodableValue("width")] = flutter::EncodableValue(width);
-  event[flutter::EncodableValue("height")] = flutter::EncodableValue(height);
-  event[flutter::EncodableValue("jpeg")] = flutter::EncodableValue(jpeg);
-  preview_sink_->Success(flutter::EncodableValue(event));
-  FlutterDesktopMessengerUnlock(messenger_ref_);
 }
 
 void ScreenCapturePlugin::SetPreviewParams(int index, int width, int height,
@@ -890,11 +1200,26 @@ bool ScreenCapturePlugin::StartCapture(
     *error = "tasks must be a list";
     return false;
   }
+  if (tasks->empty()) {
+    *error = "tasks must not be empty";
+    return false;
+  }
 
   const int preview_fps = GetInt(arguments, "previewFps", 15);
   const int preview_width = GetInt(arguments, "previewWidth", 640);
   const int preview_height = GetInt(arguments, "previewHeight", 360);
   const int preview_quality = GetInt(arguments, "previewQuality", 70);
+
+  const bool has_rtmp_task =
+      std::any_of(tasks->begin(), tasks->end(), [](const auto& item) {
+        const auto* task = std::get_if<flutter::EncodableMap>(&item);
+        return task != nullptr && !GetString(*task, "rtmpUrl", "").empty();
+      });
+  if (!has_rtmp_task && preview_fps <= 0) {
+    StopWorkers();
+    *error = "RTMP and preview are both disabled";
+    return false;
+  }
 
   StopWorkers();
   {
@@ -953,12 +1278,24 @@ bool ScreenCapturePlugin::StartCapture(
     workers.push_back(std::make_unique<CaptureWorker>(this, config, preview_fps));
   }
 
+  if (workers.empty()) {
+    *error = "no valid capture task";
+    return false;
+  }
+  for (auto& worker : workers) {
+    std::string worker_error;
+    if (!worker->Start(&worker_error)) {
+      for (auto& started_worker : workers) {
+        started_worker->Stop();
+      }
+      *error = worker_error.empty() ? "capture worker failed to initialize"
+                                    : worker_error;
+      return false;
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(worker_mutex_);
     workers_ = std::move(workers);
-  }
-  for (auto& worker : workers_) {
-    worker->Start();
   }
   LogLine("started " + std::to_string(workers_.size()) + " capture task(s)");
   return true;

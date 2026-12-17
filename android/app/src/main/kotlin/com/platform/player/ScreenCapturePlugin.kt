@@ -24,7 +24,6 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import android.view.Surface
 import android.view.WindowManager
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -62,14 +61,14 @@ class ScreenCapturePlugin :
         /**
          * 镜像尺寸上限。
          *
-         * 实测：VirtualDisplay 镜像到 1728x1080 及以上时，本机（MTK）会冻住前台播放器的
-         * 视频画面（CPU/合成并未过载，是平台镜像路径的问题）；1280x720 及以下正常。
+         * Keep mirroring below 720p to reduce interference with hardware video
+         * layers on devices whose compositor stalls when MediaProjection is active.
          */
-        private const val MAX_CAPTURE_WIDTH = 1280
-        private const val MAX_CAPTURE_HEIGHT = 720
+        private const val MAX_CAPTURE_WIDTH = 960
+        private const val MAX_CAPTURE_HEIGHT = 540
 
-        /** 帧中继上限，避免满帧拷贝与 GPU 合成拖慢前台视频渲染。 */
-        private const val MAX_RELAY_FPS = 30
+        /** Limit compositor and pixel-copy work while leaving the player responsive. */
+        private const val MAX_RELAY_FPS = 15
     }
 
     private data class TaskConfig(
@@ -85,11 +84,13 @@ class ScreenCapturePlugin :
 
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
+    private var statusEventChannel: EventChannel? = null
     private var appContext: Context? = null
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
 
     @Volatile private var eventSink: EventChannel.EventSink? = null
+    @Volatile private var statusSink: EventChannel.EventSink? = null
     private var pendingResult: MethodChannel.Result? = null
     private var tasks: List<TaskConfig> = emptyList()
     private var previewFps = 15
@@ -108,6 +109,21 @@ class ScreenCapturePlugin :
         eventChannel = EventChannel(binding.binaryMessenger, PREVIEW_CHANNEL).also {
             it.setStreamHandler(this)
         }
+        statusEventChannel =
+            EventChannel(binding.binaryMessenger, "dcm/desktop_capture/status").also {
+                it.setStreamHandler(object : EventChannel.StreamHandler {
+                    override fun onListen(
+                        arguments: Any?,
+                        events: EventChannel.EventSink?,
+                    ) {
+                        statusSink = events
+                    }
+
+                    override fun onCancel(arguments: Any?) {
+                        statusSink = null
+                    }
+                })
+            }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -115,7 +131,10 @@ class ScreenCapturePlugin :
         methodChannel = null
         eventChannel?.setStreamHandler(null)
         eventChannel = null
+        statusEventChannel?.setStreamHandler(null)
+        statusEventChannel = null
         eventSink = null
+        statusSink = null
         stopCapture()
         appContext = null
     }
@@ -189,7 +208,8 @@ class ScreenCapturePlugin :
         previewHeight = (arguments?.get("previewHeight") as? Number)?.toInt() ?: 360
         previewQuality = (arguments?.get("previewQuality") as? Number)?.toInt() ?: 70
 
-        if (tasks.isEmpty()) {
+        val hasRtmpTask = tasks.any { it.rtmpUrl.isNotBlank() }
+        if (tasks.isEmpty() || (!hasRtmpTask && previewFps <= 0)) {
             stopCapture()
             result.success(false)
             return
@@ -199,33 +219,50 @@ class ScreenCapturePlugin :
             result.success(startCapture())
             return
         }
+        if (arguments?.get("automaticRetry") == true) {
+            result.error(
+                "authorization_required",
+                "Automatic retry requires active MediaProjection authorization",
+                null,
+            )
+            return
+        }
 
         val act = activity
         val ctx = appContext
         if (act == null || ctx == null) {
             Log.w(TAG, "start requested without a foreground activity")
-            result.success(false)
+            result.error("activity_unavailable", "No foreground activity", null)
             return
         }
         pendingResult = result
         val manager =
             ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        act.startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CODE)
+        try {
+            act.startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CODE)
+        } catch (t: Throwable) {
+            if (pendingResult === result) {
+                pendingResult = null
+            }
+            Log.e(TAG, "screen capture permission request failed", t)
+            result.error("permission_request_failed", t.message, null)
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != REQUEST_CODE) {
             return false
         }
-        val result = pendingResult
-        pendingResult = null
+        val result = pendingResult ?: return true
         val ctx = appContext ?: run {
-            result?.success(false)
+            pendingResult = null
+            result.error("activity_unavailable", "Plugin is detached", null)
             return true
         }
         if (resultCode != Activity.RESULT_OK || data == null) {
             Log.w(TAG, "screen capture permission denied")
-            result?.success(false)
+            pendingResult = null
+            result.error("permission_denied", "Screen capture permission denied", null)
             return true
         }
         val manager =
@@ -234,8 +271,16 @@ class ScreenCapturePlugin :
         // mediaProjection 前台服务 → 才能调用 getMediaProjection 与创建虚拟显示。
         try {
             WebRtcProjectionService.start(ctx) { ready ->
+                if (pendingResult !== result) {
+                    return@start
+                }
                 if (!ready) {
-                    result?.success(false)
+                    pendingResult = null
+                    result.error(
+                        "authorization_required",
+                        "MediaProjection service is unavailable",
+                        null,
+                    )
                     return@start
                 }
                 val captured = try {
@@ -245,20 +290,40 @@ class ScreenCapturePlugin :
                     null
                 }
                 if (captured == null) {
-                    result?.success(false)
+                    pendingResult = null
+                    result.error(
+                        "authorization_required",
+                        "Unable to acquire MediaProjection authorization",
+                        null,
+                    )
                     return@start
                 }
                 projection = captured
                 captured.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() {
-                        mainHandler.post { stopCapture() }
+                        mainHandler.post {
+                            if (projection !== captured) {
+                                return@post
+                            }
+                            stopCapture()
+                            statusSink?.success(
+                                mapOf(
+                                    "state" to "authorization_required",
+                                    "reason" to "MediaProjection was stopped by the system",
+                                ),
+                            )
+                        }
                     }
                 }, mainHandler)
-                result?.success(startCapture())
+                pendingResult = null
+                result.success(startCapture())
             }
         } catch (t: Throwable) {
             Log.e(TAG, "startForegroundService failed", t)
-            result?.success(false)
+            if (pendingResult === result) {
+                pendingResult = null
+            }
+            result.error("authorization_required", t.message, null)
         }
         return true
     }
@@ -286,7 +351,17 @@ class ScreenCapturePlugin :
             previewWidth,
             previewHeight,
             previewQuality,
-        ) { eventSink }
+            { eventSink },
+        ) { reason ->
+            mainHandler.post {
+                statusSink?.success(
+                    mapOf(
+                        "state" to "restartable_failure",
+                        "reason" to reason,
+                    ),
+                )
+            }
+        }
         if (!captureEngine.start()) {
             captureEngine.stop()
             return false
@@ -302,6 +377,9 @@ class ScreenCapturePlugin :
     }
 
     private fun stopCapture() {
+        val pending = pendingResult
+        pendingResult = null
+        pending?.success(false)
         stopEngineOnly()
         val mediaProjection = projection
         projection = null
@@ -355,6 +433,7 @@ class ScreenCapturePlugin :
         requestedPreviewHeight: Int,
         requestedQuality: Int,
         private val sinkProvider: () -> EventChannel.EventSink?,
+        private val failureReporter: (String) -> Unit,
     ) {
         private val workers = ArrayList<VideoWorker>()
         private var previewThread: HandlerThread? = null
@@ -373,7 +452,7 @@ class ScreenCapturePlugin :
         /**
          * 帧中继频率：取编码与预览需求的最大值并限幅。
          *
-         * 重活（缩放/JPEG/绘制到编码器 Surface）放在独立的 relay 线程，
+         * 重活（缩放/JPEG/YUV 转换）放在独立的 relay 线程，
          * ImageReader 线程只做一次像素拷贝并把最新帧交接出去，
          * 保证 VirtualDisplay 的消费端始终能及时归还缓冲，避免卡死镜像屏合成。
          */
@@ -439,13 +518,25 @@ class ScreenCapturePlugin :
             captureWidth = captureW
             captureHeight = captureH
 
+            var workerStartFailed = false
             for (task in rtmpTasks) {
-                val worker = VideoWorker(task, captureW, captureH)
+                val worker = VideoWorker(task, captureW, captureH) { reason ->
+                    failureReporter("RTMP encoder task ${task.index}: $reason")
+                }
                 if (worker.start()) {
                     workers.add(worker)
                 } else {
                     worker.stop()
+                    workerStartFailed = true
                 }
+            }
+            if (workerStartFailed) {
+                for (worker in workers) {
+                    worker.stop()
+                }
+                workers.clear()
+                running = false
+                return false
             }
 
             var relay = previewFps
@@ -518,7 +609,7 @@ class ScreenCapturePlugin :
             val handler = Handler(thread.looper)
             previewHandler = handler
             val reader = try {
-                ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4)
+                ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             } catch (t: Throwable) {
                 Log.e(TAG, "create ImageReader failed", t)
                 return false
@@ -768,20 +859,21 @@ class ScreenCapturePlugin :
         private val task: TaskConfig,
         private val captureWidth: Int,
         private val captureHeight: Int,
+        private val onFatalError: (String) -> Unit,
     ) {
         private var codec: MediaCodec? = null
-        private var inputSurface: Surface? = null
+        private val pixels = IntArray(captureWidth * captureHeight)
         private var thread: Thread? = null
         private var lastFrameAt = 0L
+        private var firstPresentationTimeUs: Long? = null
 
         val targetFps: Int get() = task.fps.coerceAtLeast(1)
 
         @Volatile private var running = false
         private var publisher: RtmpPublisher? = null
 
-        /** 把一帧绘制到编码器输入 Surface（GPU 合成，不改分辨率）。 */
+        /** 转换为 YUV420 输入帧，避免锁定编码器 Surface 的硬件 Canvas。 */
         fun pushFrame(bitmap: Bitmap) {
-            val surface = inputSurface ?: return
             if (!running) {
                 return
             }
@@ -791,20 +883,102 @@ class ScreenCapturePlugin :
                 return
             }
             lastFrameAt = now
-            try {
-                val canvas = surface.lockHardwareCanvas()
-                try {
-                    canvas.drawBitmap(
-                        bitmap,
-                        Rect(0, 0, captureWidth, captureHeight),
-                        Rect(0, 0, captureWidth, captureHeight),
-                        null,
-                    )
-                } finally {
-                    surface.unlockCanvasAndPost(canvas)
-                }
+            val encoder = codec ?: return
+            val inputIndex = try {
+                encoder.dequeueInputBuffer(0)
             } catch (t: Throwable) {
-                Log.w(TAG, "task ${task.index}: push frame failed: ${t.message}")
+                Log.w(TAG, "task ${task.index}: dequeue input buffer failed: ${t.message}")
+                return
+            }
+            if (inputIndex < 0) return
+
+            var inputImage: Image? = null
+            var queued = false
+            try {
+                inputImage = encoder.getInputImage(inputIndex)
+                    ?: throw IllegalStateException("encoder returned no input image")
+                writeYuv420(inputImage!!, bitmap)
+                inputImage?.close()
+                inputImage = null
+                encoder.queueInputBuffer(
+                    inputIndex,
+                    0,
+                    captureWidth * captureHeight * 3 / 2,
+                    System.nanoTime() / 1000L,
+                    0,
+                )
+                queued = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "task ${task.index}: queue frame failed: ${t.message}")
+                inputImage?.close()
+                if (!queued) {
+                    try {
+                        encoder.queueInputBuffer(inputIndex, 0, 0, System.nanoTime() / 1000L, 0)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        private fun writeYuv420(image: Image, bitmap: Bitmap) {
+            bitmap.getPixels(pixels, 0, captureWidth, 0, 0, captureWidth, captureHeight)
+            val planes = image.planes
+            if (planes.size < 3) {
+                throw IllegalStateException("encoder input image has fewer than three planes")
+            }
+            val yPlane = planes[0]
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+            val yBuffer = yPlane.buffer
+            val uBuffer = uPlane.buffer
+            val vBuffer = vPlane.buffer
+            val yOffset = yBuffer.position()
+            val uOffset = uBuffer.position()
+            val vOffset = vBuffer.position()
+            for (row in 0 until captureHeight) {
+                for (column in 0 until captureWidth) {
+                    val color = pixels[row * captureWidth + column]
+                    val red = (color shr 16) and 0xFF
+                    val green = (color shr 8) and 0xFF
+                    val blue = color and 0xFF
+                    val y = ((66 * red + 129 * green + 25 * blue + 128) shr 8) + 16
+                    yBuffer.put(
+                        yOffset + row * yPlane.rowStride + column * yPlane.pixelStride,
+                        y.coerceIn(0, 255).toByte(),
+                    )
+                }
+            }
+            for (row in 0 until captureHeight step 2) {
+                for (column in 0 until captureWidth step 2) {
+                    var red = 0
+                    var green = 0
+                    var blue = 0
+                    for (dy in 0..1) {
+                        for (dx in 0..1) {
+                            val color = pixels[(row + dy) * captureWidth + column + dx]
+                            red += (color shr 16) and 0xFF
+                            green += (color shr 8) and 0xFF
+                            blue += color and 0xFF
+                        }
+                    }
+                    red /= 4
+                    green /= 4
+                    blue /= 4
+                    val chromaRow = row / 2
+                    val chromaColumn = column / 2
+                    val u = ((-38 * red - 74 * green + 112 * blue + 128) shr 8) + 128
+                    val v = ((112 * red - 94 * green - 18 * blue + 128) shr 8) + 128
+                    uBuffer.put(
+                        uOffset + chromaRow * uPlane.rowStride +
+                            chromaColumn * uPlane.pixelStride,
+                        u.coerceIn(0, 255).toByte(),
+                    )
+                    vBuffer.put(
+                        vOffset + chromaRow * vPlane.rowStride +
+                            chromaColumn * vPlane.pixelStride,
+                        v.coerceIn(0, 255).toByte(),
+                    )
+                }
             }
         }
 
@@ -819,7 +993,7 @@ class ScreenCapturePlugin :
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
             format.setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
             )
             format.setInteger(MediaFormat.KEY_BIT_RATE, task.bitrate.coerceAtLeast(1) * 1000)
             format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -828,27 +1002,16 @@ class ScreenCapturePlugin :
                 (task.gop.coerceAtLeast(fps) / fps).coerceAtLeast(1),
             )
             val encoder = try {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                    configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                }
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             } catch (t: Throwable) {
                 Log.e(TAG, "task ${task.index}: create encoder failed", t)
                 return false
             }
-            val surface = try {
-                encoder.createInputSurface()
-            } catch (t: Throwable) {
-                Log.e(TAG, "task ${task.index}: create input surface failed", t)
-                try {
-                    encoder.release()
-                } catch (_: Throwable) {
-                }
-                return false
-            }
             try {
+                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 encoder.start()
             } catch (t: Throwable) {
-                Log.e(TAG, "task ${task.index}: encoder start failed", t)
+                Log.e(TAG, "task ${task.index}: encoder configuration/start failed", t)
                 try {
                     encoder.release()
                 } catch (_: Throwable) {
@@ -856,8 +1019,8 @@ class ScreenCapturePlugin :
                 return false
             }
             codec = encoder
-            inputSurface = surface
             running = true
+            firstPresentationTimeUs = null
             publisher = RtmpPublisher(task.rtmpUrl, width, height, fps)
             thread = Thread({ drain(encoder) }, "dcm-video-${task.index}").also {
                 it.isDaemon = true
@@ -871,8 +1034,6 @@ class ScreenCapturePlugin :
             running = false
             thread?.join(800)
             thread = null
-            val surface = inputSurface
-            inputSurface = null
             val encoder = codec
             codec = null
             if (encoder != null) {
@@ -885,20 +1046,20 @@ class ScreenCapturePlugin :
                 } catch (_: Throwable) {
                 }
             }
-            try {
-                surface?.release()
-            } catch (_: Throwable) {
-            }
             publisher?.close()
             publisher = null
         }
 
         private fun drain(encoder: MediaCodec) {
             val info = MediaCodec.BufferInfo()
+            var failure: String? = null
             while (running) {
                 val status = try {
                     encoder.dequeueOutputBuffer(info, 10000)
                 } catch (t: Throwable) {
+                    if (running) {
+                        failure = "encoder output failed: ${t.message}"
+                    }
                     break
                 }
                 if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -943,11 +1104,19 @@ class ScreenCapturePlugin :
                     continue
                 }
                 val keyframe = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                val firstPts = firstPresentationTimeUs ?: info.presentationTimeUs.also {
+                    firstPresentationTimeUs = it
+                }
                 publisher?.publishVideo(
                     annexBToAvcc(data),
-                    info.presentationTimeUs / 1000L,
+                    (info.presentationTimeUs - firstPts).coerceAtLeast(0L) / 1000L,
                     keyframe,
                 )
+            }
+            val error = failure
+            if (running && error != null) {
+                running = false
+                onFatalError(error)
             }
         }
 

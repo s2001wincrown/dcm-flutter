@@ -201,7 +201,11 @@ class RtmpPublisher(
                 close()
                 return false
             }
-            waitFor("NetStream.Publish.Start")
+            if (waitFor("NetStream.Publish.Start") == null) {
+                Log.w(TAG, "publish command was not accepted")
+                close()
+                return false
+            }
 
             socket?.soTimeout = 0
             connected = true

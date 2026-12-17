@@ -6,10 +6,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // 最小可用的 RTMP 推流实现：完成握手、connect / createStream / publish，
@@ -26,6 +28,10 @@ class RtmpPublisher {
   void Configure(const std::string& url, int width, int height, int fps);
 
   bool configured() const { return configured_; }
+  const std::string& last_error() const { return last_error_; }
+  void SetProgressCallback(std::function<void(const std::string&)> callback) {
+    progress_callback_ = std::move(callback);
+  }
 
   // 编码器给出的 AVCDecoderConfigurationRecord，用于 FLV 的 AVC sequence header。
   void SetSequenceHeader(const std::vector<uint8_t>& header);
@@ -59,8 +65,11 @@ class RtmpPublisher {
   bool SendMetadata();
   bool ReadMessage(std::vector<uint8_t>* payload, uint8_t* message_type,
                    uint32_t* message_stream_id);
+  void HandleControlMessage(uint8_t message_type,
+                            const std::vector<uint8_t>& payload);
   bool ReadExact(void* buffer, size_t size);
   bool SendAll(const void* buffer, size_t size);
+  void ReportProgress(const std::string& message);
   // 读取消息直到某个 AMF0 字符串等于 expected；命中返回 true。
   bool WaitFor(const std::string& expected, std::vector<double>* numbers);
   void StartReader();
@@ -73,6 +82,8 @@ class RtmpPublisher {
   std::string app_;
   std::string stream_name_;
   std::string tc_url_;
+  std::string last_error_;
+  std::function<void(const std::string&)> progress_callback_;
   uint16_t port_ = 1935;
   bool configured_ = false;
 

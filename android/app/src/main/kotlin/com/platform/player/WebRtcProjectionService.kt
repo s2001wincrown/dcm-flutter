@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 
 /**
@@ -21,6 +22,8 @@ import android.util.Log
  * onActivityResult 拿到授权后再启动。
  */
 class WebRtcProjectionService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -52,6 +55,7 @@ class WebRtcProjectionService : Service() {
             return
         }
         foregroundReady = true
+        acquireWakeLock()
         if (callback != null) {
             Handler(Looper.getMainLooper()).post { callback(true) }
         }
@@ -61,7 +65,28 @@ class WebRtcProjectionService : Service() {
 
     override fun onDestroy() {
         foregroundReady = false
+        wakeLock?.let { lock ->
+            if (lock.isHeld) {
+                lock.release()
+            }
+        }
+        wakeLock = null
         super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "$packageName:screen-capture",
+            ).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "acquire capture wake lock failed", t)
+        }
     }
 
     private fun buildNotification(): Notification {

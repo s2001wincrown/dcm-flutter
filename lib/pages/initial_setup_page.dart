@@ -235,6 +235,7 @@ class _InitialSetupPageState extends State<InitialSetupPage> {
       );
       if (widget.reloadSettings) {
         await resetPlayerSettings();
+        await PlayerRegisterImpl.reset();
         final contentTypesFile =
             File(path.join(App().dataPath, 'ContentTypes.xml'));
         if (await contentTypesFile.exists()) {
@@ -286,7 +287,7 @@ class _InitialSetupPageState extends State<InitialSetupPage> {
       // Ensure globalPlayer is initialized from CMS or local fallback
       await initGlobalPlayer();
     }
-    await ContentSyncBackgroundService.instance.init();
+    await ContentSyncBackgroundService.instance.reinitialize();
     if (mounted) widget.onCompleted(context);
   }
 

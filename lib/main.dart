@@ -27,6 +27,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:media_kit/media_kit.dart';
+// Android's second engine must not run MediaKit's PID-wide debug handle cleanup.
+// ignore: implementation_imports
+import 'package:media_kit/src/player/native/core/native_library.dart';
+// ignore: implementation_imports
+import 'package:media_kit/src/player/native/utils/android_helper.dart';
 import 'package:nativeapi/nativeapi.dart' as display_manager;
 import 'package:path/path.dart' as path;
 import 'package:provider/provider.dart';
@@ -218,7 +223,12 @@ void main(List<String> arguments) async {
 @pragma('vm:entry-point')
 void multiScreenMain(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
-  MediaKit.ensureInitialized();
+  if (PlatformUtils.isAndroid) {
+    AndroidHelper.ensureInitialized();
+    NativeLibrary.ensureInitialized();
+  } else {
+    MediaKit.ensureInitialized();
+  }
 
   final output = arguments.isEmpty ? 1 : (int.tryParse(arguments.first) ?? 1);
   AppGlobal.output = output;
