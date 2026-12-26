@@ -30,19 +30,28 @@ typedef CmsMessageHandler = void Function(
   MessageWrapper message,
   GeneratedMessage? payload,
 );
+typedef CmsDeviceAction = Future<bool> Function();
 
 class CmsWebSocketService {
   CmsWebSocketService({
     WebSocketChannel Function(Uri uri)? channelFactory,
     Map<CommandType, CmsMessageHandler> handlers = const {},
     MessageSyncService? messageSyncService,
+    CmsDeviceAction? restartHostAction,
+    CmsDeviceAction? shutdownAction,
+    void Function()? restartPlayerAction,
     this.initialReconnectDelay = const Duration(seconds: 1),
     this.maxReconnectAttempts,
     this.reconnectJitter = const Duration(seconds: 1),
     this.connectionTimeout = const Duration(seconds: 15),
   })  : _channelFactory = channelFactory ?? WebSocketChannel.connect,
         _handlers = Map.unmodifiable(handlers),
-        _messageSyncService = messageSyncService ?? MessageSyncService() {
+        _messageSyncService = messageSyncService ?? MessageSyncService(),
+        _restartHostAction = restartHostAction ?? PlayerLogImpl.restartAction,
+        _shutdownAction = shutdownAction ?? PlayerLogImpl.shutdownDevice,
+        _restartPlayerAction = restartPlayerAction ??
+            (() => notifyMainIsolatePlaylistRefresh(
+                PlayerNotice.eCMSREMOTEACTIONNOTICE.index, 0, 'restart_app')) {
     _taskMessageEnqueuer = _enqueueTaskMessage;
     PlayerTaskFile.messageSyncEnqueuer = _taskMessageEnqueuer;
   }
@@ -54,6 +63,9 @@ class CmsWebSocketService {
   final WebSocketChannel Function(Uri uri) _channelFactory;
   final Map<CommandType, CmsMessageHandler> _handlers;
   final MessageSyncService _messageSyncService;
+  final CmsDeviceAction _restartHostAction;
+  final CmsDeviceAction _shutdownAction;
+  final void Function() _restartPlayerAction;
   final Duration initialReconnectDelay;
   final int? maxReconnectAttempts;
   final Duration reconnectJitter;
@@ -216,8 +228,7 @@ class CmsWebSocketService {
       return;
     }
     final delay = ServerClock.instance.delayUntil(startTime);
-    final tolerance =
-        command.tolerance > 0 ? command.tolerance : 5000;
+    final tolerance = command.tolerance > 0 ? command.tolerance : 5000;
     if (delay.inMilliseconds < -tolerance) {
       logW(
           'CMD_SYNC_PLAY expired by ${-delay.inMilliseconds}ms '
@@ -345,10 +356,7 @@ class CmsWebSocketService {
       case CommandType.CMD_WEATHER:
       case CommandType.CMD_CONTENT_LIST:
       case CommandType.CMD_MONITOR:
-      case CommandType.CMD_RESET_DCM_PLAYER:
-      case CommandType.CMD_RESET_HOST:
       case CommandType.CMD_SMS_CONTROL:
-      case CommandType.CMD_SHUTDOWN:
       case CommandType.CMD_UNIQUE_NAME:
       case CommandType.CMD_CONNECTION:
       case CommandType.CMD_LIGHT_BOX:
@@ -357,12 +365,37 @@ class CmsWebSocketService {
         logD('CMS WebSocket command: ${message.command}', syncTag);
         _notify(message, null);
         break;
+      case CommandType.CMD_RESET_DCM_PLAYER:
+        logI('CMS requested application restart', syncTag);
+        _restartPlayerAction();
+        _notify(message, null);
+        break;
+      case CommandType.CMD_RESET_HOST:
+        logW('CMS requested device restart', syncTag);
+        unawaited(_runDeviceAction('device restart', _restartHostAction));
+        _notify(message, null);
+        break;
+      case CommandType.CMD_SHUTDOWN:
+        logW('CMS requested device shutdown', syncTag);
+        unawaited(_runDeviceAction('device shutdown', _shutdownAction));
+        _notify(message, null);
+        break;
       case CommandType.CMD_UNKNOWN:
         logW('Ignoring unknown CMS WebSocket command', syncTag);
         return;
     }
     if (!_messages.isClosed) {
       _messages.add(message);
+    }
+  }
+
+  Future<void> _runDeviceAction(String action, CmsDeviceAction run) async {
+    try {
+      if (!await run()) {
+        logE('CMS $action request failed', syncTag);
+      }
+    } on Object catch (error, stackTrace) {
+      logE('CMS $action request failed: $error', error, stackTrace, syncTag);
     }
   }
 

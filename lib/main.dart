@@ -81,9 +81,25 @@ void _registerContentSyncPlayerRefreshPort() {
         } catch (error, stack) {
           logE('WebRTC command handling failed: $error', error, stack);
         }
+      } else if (messageInfo.messageID ==
+          PlayerNotice.eCMSREMOTEACTIONNOTICE.index) {
+        if (messageInfo.messageName == 'restart_app') {
+          unawaited(_restartApplication());
+        } else {
+          logW(
+              'Ignoring unknown CMS remote action: ${messageInfo.messageName}');
+        }
       }
     }
   });
+}
+
+Future<void> _restartApplication() async {
+  try {
+    await AppWatchdog.restartApp();
+  } on Object catch (error, stackTrace) {
+    logE('CMS application restart failed: $error', error, stackTrace);
+  }
 }
 
 void main(List<String> arguments) async {
@@ -134,8 +150,10 @@ void main(List<String> arguments) async {
     if (primaryDisplay != null) {
       primaryDisplaySize = primaryDisplay.size;
       // 起点取显示器实际坐标，避免主屏不在原点时窗口落错位置
-      primaryRect = Rect.fromLTWH(primaryDisplay.position.dx,
-          primaryDisplay.position.dy, primaryDisplay.size.width,
+      primaryRect = Rect.fromLTWH(
+          primaryDisplay.position.dx,
+          primaryDisplay.position.dy,
+          primaryDisplay.size.width,
           primaryDisplay.size.height);
     }
     logD(

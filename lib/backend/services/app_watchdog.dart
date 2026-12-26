@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 
 class AppWatchdog {
@@ -16,6 +17,8 @@ class AppWatchdog {
   static const Duration _frameRequestInterval = Duration(seconds: 5);
   static const int _portBase = 20000;
   static const int _portRange = 40000;
+  static const MethodChannel _appControlChannel =
+      MethodChannel('dcm/app_control');
 
   static ServerSocket? _instanceServer;
   static Socket? _parentSocket;
@@ -484,6 +487,28 @@ class AppWatchdog {
         _userExitAcknowledged = null;
       }
     }
+  }
+
+  static Future<void> restartApp() async {
+    if (Platform.isAndroid) {
+      await _appControlChannel.invokeMethod<void>('restartApp');
+      return;
+    }
+
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      if (_parentSocket != null) {
+        exit(70);
+      }
+      await Process.start(
+        Platform.resolvedExecutable,
+        Platform.executableArguments,
+        mode: ProcessStartMode.detached,
+      );
+      exit(0);
+    }
+
+    throw UnsupportedError(
+        'Application restart is not supported on this platform.');
   }
 }
 
