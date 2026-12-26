@@ -55,3 +55,50 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+# Bundle the Microsoft Visual C++ runtime with the Windows application.
+# Some release DLLs (for example libmpv/libwebrtc/native plugins) depend on
+# the VC runtime and cannot be started on machines that do not install it.
+set(_vc_runtime_names
+  concrt140.dll
+  msvcp140.dll
+  msvcp140_1.dll
+  msvcp140_2.dll
+  msvcp140_atomic_wait.dll
+  msvcp140_codecvt_ids.dll
+  vcruntime140.dll
+  vcruntime140_1.dll
+  vcruntime140_threads.dll
+)
+
+file(GLOB_RECURSE _vc_runtime_matches
+  "C:/Program Files/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT/*.dll"
+)
+foreach(_runtime_name IN LISTS _vc_runtime_names)
+  unset(_runtime_match)
+  foreach(_candidate IN LISTS _vc_runtime_matches)
+    get_filename_component(_candidate_name "${_candidate}" NAME)
+    if(_candidate_name STREQUAL _runtime_name)
+      set(_runtime_match "${_candidate}")
+    endif()
+  endforeach()
+  if(_runtime_match)
+    add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+      "${_runtime_match}"
+      "$<TARGET_FILE_DIR:${BINARY_NAME}>/${_runtime_name}"
+    )
+  endif()
+endforeach()
+
+file(GLOB_RECURSE _vc_redist_installers
+  "C:/Program Files/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/vc_redist.x64.exe"
+)
+if(_vc_redist_installers)
+  list(GET _vc_redist_installers 0 _vc_redist_installer)
+  add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    "${_vc_redist_installer}"
+    "$<TARGET_FILE_DIR:${BINARY_NAME}>/VC_redist.x64.exe"
+  )
+endif()
