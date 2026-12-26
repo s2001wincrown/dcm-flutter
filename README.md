@@ -6,7 +6,64 @@ DMC Digital Signage Player
 
 基于 Flutter 和 Dart 构建的跨平台全屏数字标牌与媒体播放解决方案，适用于多区域显示布局场景。系统可将屏幕划分为多个可自定义大小和位置的播放区域，并支持在本地文件与网络资源之间切换播放各类媒体内容。
 
-## 最新更新（v1.1.1+49）
+## 最新更新（v1.2.0+50）
+
+### 屏幕采集、RTMP 推流与 MJPEG 预览
+
+播放器可在 Windows 与 Android 上将指定显示器（或显示器局部区域）实时采集、编码为 H.264，并通过 RTMP 推送到流媒体服务器；同时可在 HTTP 管理端口查看 MJPEG 预览画面，便于本地监看与排障。
+
+- 采集与编码在原生侧完成：Windows 使用 GDI 采集 + Media Foundation H.264 编码；Android 使用 `MediaProjection`（单一 VirtualDisplay 镜像，镜像尺寸上限 960×540）+ MediaCodec（AVC）编码，Annex-B 码流转换为 AVCC 后由原生 `RtmpPublisher` 推送。
+- RTMP 推流：内置轻量 RTMP 客户端（AMF0 命令、chunk 大小 4096、发送 metadata 与 AVC sequence header），仅推送视频轨；断线后每 3 秒退避重连并重发序列头。
+- MJPEG 预览：复用 HTTP 管理服务端口，不额外监听端口；同一路采集的多个观看者共享同一套编码参数（后连接的请求会切换该路参数），`max_fps` 按客户端分别限速。
+- 容错与重试：采集启动失败、原生采集停止、预览流中断等可恢复错误按指数退避自动重试（初始 3 秒，逐次翻倍，上限 48 秒）；Android 缺少 MediaProjection 授权时进入等待状态，不会自动重试，需再次启动采集（如重启应用）并完成系统授权，原生通过 `dcm/desktop_capture/status` 事件通道上报 `authorization_required` / `restartable_failure`。
+- 启动时机：应用首帧渲染完成后按 `dcm.dat` 中的采集配置自动启动，修改配置后需重启应用生效。
+
+采集相关配置（`dcm.dat` 的 `Global Setting.*`）：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CaptureEnable` | `0` | 采集总开关，`0` 关闭 |
+| `CaptureMonitor` | `0` | 采集显示器：`-1` 采集全部输出（每屏一路）、`0` 只采集 displayId 0、`0,1` 分别采集 0 和 1 |
+| `CaptureRect` | 空 | 采集区域 `left,top,width,height`（显示器坐标），空表示整个显示器 |
+| `CaptureRtmpEnable` | `1` | RTMP 推流开关 |
+| `CaptureRtmpUrl` | `rtmp://127.0.0.1:1935/live/{uniqueName}_0{displayId}` | 推流地址模板，支持 `{uniqueName}`（播放器唯一名）与 `{displayId}`（两位补零）；多路推流且模板不含 `{displayId}` 时会在流名后追加 `_0{displayId}` |
+| `CaptureEncoder` | `x264` | 编码器名称，当前原生管线固定 H.264（其他名称会记录告警并回退） |
+| `CaptureBitrate` | `4000` | 码率（kbps） |
+| `CaptureFps` | `25` | 采集帧率 |
+| `CaptureGop` | `50` | GOP 长度 |
+| `CaptureWidth` / `CaptureHeight` | `0` | 编码尺寸，`0` 表示使用实际采集尺寸 |
+| `CapturePreviewEnable` | `1` | MJPEG 预览开关 |
+| `CapturePreviewWidth` / `CapturePreviewHeight` | `640` / `360` | 预览尺寸 |
+| `CapturePreviewQuality` | `70` | 预览 JPEG 质量（10–95） |
+| `CapturePreviewFps` | `15` | 预览帧率上限 |
+
+预览地址（与管理服务同端口，**免鉴权**，方便直接用浏览器或播放器打开）：
+
+- `/preview`、`/preview/1`：第 1 路采集的预览页面；`/preview/<n>` 为第 n 路。
+- `/preview/<n>/stream`：第 n 路的 MJPEG 连续流；只配置一路采集时 `/preview/stream` 等价于 `/preview/1/stream`。
+- 支持查询参数 `width`、`height`、`quality`、`max_fps`，缺省为 640×360、质量 70、15fps。
+
+涉及文件：
+
+- `lib/backend/services/desktop_capture_service.dart`：解析配置、下发采集任务、失败重试与状态处理
+- `lib/backend/services/mjpeg_preview_server.dart`：`/preview` 路由与 MJPEG 广播
+- `android/app/src/main/kotlin/com/platform/player/ScreenCapturePlugin.kt`、`RtmpPublisher.kt`：Android 采集、编码与推流
+- `windows/runner/screen_capture_plugin.cpp`、`h264_encoder.cpp`、`rtmp_publisher.cpp`：Windows 采集、编码与推流
+- `lib/backend/services/http_management_server.dart`：预览路由挂载
+
+### CMS 远程控制（重启应用 / 重启设备 / 关机）
+
+CMS 可通过 WebSocket 下发以下命令遥控播放器（此前这些命令仅记录日志、不做处理）：
+
+| 命令 | 值 | 行为 |
+| --- | --- | --- |
+| `CMD_RESET_DCM_PLAYER` | 17 | 重启播放器应用 |
+| `CMD_RESET_HOST` | 18 | 重启设备 |
+| `CMD_SHUTDOWN` | 20 | 关闭设备 |
+
+- 重启应用：Android 通过 `dcm/app_control` 原生通道以新任务方式重新拉起应用；Windows/Linux/macOS 由 watchdog 托管时以退出码 70 通知父进程立即重启，否则以分离进程模式重新拉起自身后退出当前进程。
+- 重启/关机设备：Windows 使用 `shutdown /r` / `/s`，Linux/macOS 使用 `reboot` / `shutdown`（按需 `sudo`），Android 需要 Root 权限（`su -c reboot` / `su -c reboot -p`）；iOS 仅弹出系统提示。执行失败会记录错误日志，不影响后续命令处理。
+- 涉及文件：`lib/backend/net/cms_websocket_service.dart`、`lib/backend/services/app_watchdog.dart`、`lib/backend/net/player_log_impl.dart`、`android/app/src/main/kotlin/com/platform/player/MainActivity.kt`。
 
 ### Android 多屏独立输出
 
@@ -36,13 +93,17 @@ DMC Digital Signage Player
 
 ### 其它改进
 
+- 修复切换媒体内容后，预加载的上一段内容仍在后台继续播放的问题。
+- WebRTC 采集与 PeerConnection 移到主 Isolate，后台 Isolate 的 CMS WebSocket 通过端口桥接转发信令；本地流改用逐轨 `addTrack`（Unified Plan），避免原生断言崩溃。
 - 修复 Android 平台「文件已存在仍重复下载」：统一路径分隔符与大小写、2 秒时间容差、正式目录与临时目录双重查找。
 - 播放器内核（media_kit）改为懒加载，按需创建，降低启动开销。
-- 应用构建版本号与 GitHub 发布版本同步（1.1.1+49）。
+- 应用构建版本号与 GitHub 发布版本同步（1.2.0+50）。
 
 ## 实时监控推流（WebRTC）
 
 播放器可将当前播放画面实时推送给 CMS，用于远程监看。信令复用已有的 CMS WebSocket 通道，**不额外建立 WebSocket 连接**；媒体流走标准 WebRTC（SRTP），播放器作为 SDP **answerer**。
+
+由于 `flutter_webrtc` 的 EventChannel 不支持在后台 Isolate 运行，采集与 PeerConnection 全部在主 Isolate 完成，后台 Isolate 中的 CMS WebSocket 通过端口桥接双向转发命令与 SDP/ICE 回调；本地流以逐轨 `addTrack` 加入连接（Unified Plan）。
 
 ### 命令定义
 
@@ -106,6 +167,8 @@ CMS ──CMD_WEBRTC_STOP(32)──▶ 播放器      停止推流并释放资�
 - `lib/proto/websocket_def.*`、`websocket_def.protobuf`：命令与消息定义
 - `lib/backend/services/webrtc_publishing_service.dart`：采集 + PeerConnection + 信令收发
 - `lib/backend/net/cms_websocket_service.dart`：WebSocket 命令分发与发送桥接
+- `lib/backend/net/content_sync_service.dart`：后台/主 Isolate 之间的 WebRTC 消息转发
+- `lib/main.dart`：主 Isolate 的 WebRTC 命令处理与信令回传注册
 - `android/app/src/main/kotlin/com/platform/player/WebRtcProjectionService.kt`：mediaProjection 前台服务
 - `android/app/src/main/AndroidManifest.xml`：`FOREGROUND_SERVICE_MEDIA_PROJECTION` 权限与服务声明
 
@@ -123,6 +186,8 @@ CMS ──CMD_WEBRTC_STOP(32)──▶ 播放器      停止推流并释放资�
 - 支持系统开机自动启动。
 - 可作为单机播放器独立运行，也可与 CMS 服务同步更新，实现远程内容管理与集中控制。
 - 支持通过 CMS 向播放器发布紧急消息。
+- 支持屏幕采集与 RTMP 推流（Windows、Android），并可通过 HTTP 管理端口查看 MJPEG 预览。
+- 支持 CMS 远程重启应用、重启设备与关机。
 - 支持 Windows、macOS、Linux、Android、iOS 和 Web 等多平台部署。
 
 ### 亮点摘要
@@ -217,7 +282,7 @@ CMS ──CMD_WEBRTC_STOP(32)──▶ 播放器      停止推流并释放资�
 
 原生应用启动时会在 `0.0.0.0:8765` 启动 HTTP 管理服务（Flutter Web 不支持 `dart:io` Server），并提供设备托管的中文管理页面。打开应用 **设置 → HTTP 管理**，查看播放机的局域网地址和 Bearer 令牌；令牌可在该页面重新生成。浏览器页面只在当前浏览器本地保存令牌。
 
-所有管理 API（除 `/` 和 `/health` 外）均要求 `Authorization: Bearer <token>`。管理接口包括：
+所有管理 API（除 `/`、`/health` 与 `/preview*` 外）均要求 `Authorization: Bearer <token>`。管理接口包括：
 
 - `GET /api/status`、`GET /api/capabilities`：在线状态、当前节目、网络地址、存储空间与平台能力。
 - `GET /api/settings`、`PATCH /api/settings`：播放器音量、自动播放，以及白名单内的 `dcm.dat` 全局设置。`dcm` 可修改的键为 `Global Setting.Auto Reload Idle Duration`、`Global Setting.MultiMonitor`、`Global Setting.VideoSetting`、`Global Setting.Video_Render`、`Global Setting.MaxContentDuration`、`Global Setting.MaxDefaultEvent`、`Global Setting.EventMultiGroup`、`Global Setting.PlaybackSettings`、`Global Setting.PlayMode`、`Global Setting.EventTimeout`、`Global Setting.ZoneThread`、`Global Setting.Background Color`。
@@ -226,6 +291,7 @@ CMS ──CMD_WEBRTC_STOP(32)──▶ 播放器      停止推流并释放资�
 - `POST /api/content/upload?category=...&name=...`：以原始二进制请求体上传素材；支持的 category 为 `images`、`video`、`web`、`text`、`catalogues`、`playlists`。上传不会覆盖已有文件。
 - `POST /api/content/validate`：用 `{"kind":"playlist|catalogue","name":"..."}` 校验内容；`DELETE /api/content/expired` 清理过期月日历文件。
 - `GET /api/diagnostics/screenshot`、`GET /api/diagnostics/logs`、`POST /api/diagnostics/restart`：截屏、下载应用日志、请求重启设备。
+- `GET /preview`、`GET /preview/<n>`、`GET /preview/<n>/stream`：桌面采集的 MJPEG 预览页面与连续流（免鉴权，详见「屏幕采集、RTMP 推流与 MJPEG 预览」）。
 
 不要将该 HTTP 服务直接暴露到互联网或不可信网络：当前服务使用明文 HTTP，Bearer 令牌和上传内容可能被同一网络上的监听者截获。请限制在可信局域网/VPN 内访问；如需跨不可信网络管理，应在可信 TLS 反向代理之后使用。
 

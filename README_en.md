@@ -6,7 +6,64 @@ DMC Digital Signage Player
 
 A cross-platform fullscreen digital signage and media playback solution built with Flutter and Dart. It is designed for multi-zone display layouts: the screen can be divided into multiple independent playback areas, each with customizable size, layout, and content source.
 
-## What's New (v1.1.1+49)
+## What's New (v1.2.0+50)
+
+### Screen Capture, RTMP Push, and MJPEG Preview
+
+On Windows and Android the player can capture a selected display (or a rectangular region of it) in real time, encode it as H.264, and push it to a streaming server over RTMP. An MJPEG preview is also available on the HTTP management port for local monitoring and troubleshooting.
+
+- Capture and encoding run natively: Windows uses GDI capture + Media Foundation H.264 encoding; Android uses `MediaProjection` (a single mirrored VirtualDisplay, capped at 960×540) + MediaCodec (AVC), converting Annex-B output to AVCC before the native `RtmpPublisher` pushes it.
+- RTMP push: a built-in lightweight RTMP client (AMF0 commands, 4096-byte chunks, metadata and AVC sequence header) that publishes the video track only. After a disconnect it retries every 3 seconds and re-sends the sequence header.
+- MJPEG preview: served on the existing HTTP management port with no extra listener. All viewers of one capture share the same encoding parameters (a later connection switches them), while `max_fps` is throttled per client.
+- Resilience: recoverable failures (capture start failure, native capture stop, preview stream interruption) are retried automatically with exponential backoff starting at 3 seconds and capped at 48 seconds. On Android, a missing MediaProjection authorization parks the capture without automatic retries until capture is started again (for example by restarting the app) and the system consent is granted; the native side reports `authorization_required` / `restartable_failure` through the `dcm/desktop_capture/status` event channel.
+- Startup: capture starts automatically from the `dcm.dat` configuration after the first frame is rendered; configuration changes take effect after an app restart.
+
+Capture settings (`Global Setting.*` in `dcm.dat`):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `CaptureEnable` | `0` | Master switch; `0` disables capture |
+| `CaptureMonitor` | `0` | Display to capture: `-1` = every output (one capture per screen), `0` = displayId 0 only, `0,1` = displayIds 0 and 1 |
+| `CaptureRect` | empty | Capture region as `left,top,width,height` in display coordinates; empty means the whole display |
+| `CaptureRtmpEnable` | `1` | RTMP push switch |
+| `CaptureRtmpUrl` | `rtmp://127.0.0.1:1935/live/{uniqueName}_0{displayId}` | Push URL template supporting `{uniqueName}` (player unique name) and `{displayId}` (zero-padded to two digits); with multiple captures and no `{displayId}` placeholder, `_0{displayId}` is appended to the stream name |
+| `CaptureEncoder` | `x264` | Encoder name; the native pipeline always uses H.264 (other names log a warning and fall back) |
+| `CaptureBitrate` | `4000` | Bitrate in kbps |
+| `CaptureFps` | `25` | Capture frame rate |
+| `CaptureGop` | `50` | GOP length |
+| `CaptureWidth` / `CaptureHeight` | `0` | Encoding size; `0` uses the actual capture size |
+| `CapturePreviewEnable` | `1` | MJPEG preview switch |
+| `CapturePreviewWidth` / `CapturePreviewHeight` | `640` / `360` | Preview size |
+| `CapturePreviewQuality` | `70` | Preview JPEG quality (10–95) |
+| `CapturePreviewFps` | `15` | Preview frame-rate cap |
+
+Preview routes (same port as the management server, **no authentication** so browsers or players can open them directly):
+
+- `/preview`, `/preview/1`: preview page for the first capture; `/preview/<n>` for the n-th capture.
+- `/preview/<n>/stream`: continuous MJPEG stream of the n-th capture; with a single capture, `/preview/stream` equals `/preview/1/stream`.
+- Query parameters `width`, `height`, `quality`, and `max_fps` are supported; defaults are 640×360, quality 70, 15fps.
+
+Files involved:
+
+- `lib/backend/services/desktop_capture_service.dart`: config parsing, capture task dispatch, retry and status handling
+- `lib/backend/services/mjpeg_preview_server.dart`: `/preview` routing and MJPEG broadcast
+- `android/app/src/main/kotlin/com/platform/player/ScreenCapturePlugin.kt`, `RtmpPublisher.kt`: Android capture, encoding, and push
+- `windows/runner/screen_capture_plugin.cpp`, `h264_encoder.cpp`, `rtmp_publisher.cpp`: Windows capture, encoding, and push
+- `lib/backend/services/http_management_server.dart`: preview route mounting
+
+### CMS Remote Control (Restart App / Reboot Device / Shutdown)
+
+The CMS can control the player over WebSocket with the following commands (previously they were only logged, never acted upon):
+
+| Command | Value | Behavior |
+| --- | --- | --- |
+| `CMD_RESET_DCM_PLAYER` | 17 | Restart the player application |
+| `CMD_RESET_HOST` | 18 | Reboot the device |
+| `CMD_SHUTDOWN` | 20 | Shut down the device |
+
+- Restart app: on Android a `dcm/app_control` native channel relaunches the app with a new task; on Windows/Linux/macOS the app exits with code 70 to let the watchdog parent restart it immediately, or otherwise relaunches itself detached and exits the current process.
+- Reboot/shutdown: Windows uses `shutdown /r` / `/s`, Linux/macOS use `reboot` / `shutdown` (with `sudo` when needed), and Android requires root (`su -c reboot` / `su -c reboot -p`); iOS only shows a system prompt. Failures are logged and do not interrupt later command handling.
+- Files involved: `lib/backend/net/cms_websocket_service.dart`, `lib/backend/services/app_watchdog.dart`, `lib/backend/net/player_log_impl.dart`, `android/app/src/main/kotlin/com/platform/player/MainActivity.kt`.
 
 ### Android Multi-Screen Independent Output
 
@@ -36,13 +93,17 @@ When `arrTransition` is present in the program data, image slideshows play trans
 
 ### Other Improvements
 
+- Fixed preloaded media continuing to play in the background after switching to the next media item.
+- WebRTC capture and PeerConnection now run in the main isolate, with the background-isolate CMS WebSocket bridging signaling over ports; local tracks are added with per-track `addTrack` (Unified Plan) to avoid native assertion crashes.
 - Fixed repeated downloads of already-existing files on Android: normalized path separators and casing, a 2-second timestamp tolerance, and lookup in both the final and temporary directories.
 - The media player core (media_kit) is now lazily created on first use, reducing startup cost.
-- The app build version is kept in sync with the GitHub release version (1.1.1+49).
+- The app build version is kept in sync with the GitHub release version (1.2.0+50).
 
 ## Real-time Monitoring via WebRTC
 
 The player can push its live playback screen to the CMS for remote monitoring. Signaling reuses the existing CMS WebSocket channel — **no extra WebSocket connection** — while media flows over standard WebRTC (SRTP). The player acts as the SDP **answerer**.
+
+Because `flutter_webrtc` EventChannels cannot run in a background isolate, capture and the PeerConnection run entirely in the main isolate; the CMS WebSocket in the background isolate bridges commands and SDP/ICE callbacks over ports in both directions, and local tracks are added with per-track `addTrack` (Unified Plan).
 
 ### Commands
 
@@ -106,6 +167,8 @@ If the offer arrives before the PeerConnection is ready (the Android consent dia
 - `lib/proto/websocket_def.*`, `websocket_def.protobuf`: command and message definitions
 - `lib/backend/services/webrtc_publishing_service.dart`: capture + PeerConnection + signaling
 - `lib/backend/net/cms_websocket_service.dart`: WebSocket dispatch and signaling bridge
+- `lib/backend/net/content_sync_service.dart`: WebRTC message forwarding between the background and main isolates
+- `lib/main.dart`: main-isolate WebRTC command handling and signaling registration
 - `android/app/src/main/kotlin/com/platform/player/WebRtcProjectionService.kt`: mediaProjection foreground service
 - `android/app/src/main/AndroidManifest.xml`: `FOREGROUND_SERVICE_MEDIA_PROJECTION` permission and service declaration
 
@@ -123,6 +186,8 @@ This project is a professional multi-screen playback system for digital signage,
 - Automatic startup on device boot.
 - Standalone operation or synchronization with a CMS server for remote control, content updates, and centralized management.
 - Support for publishing emergency messages to players through the CMS.
+- Screen capture and RTMP push on Windows and Android, with MJPEG preview on the HTTP management port.
+- CMS-triggered app restart, device reboot, and device shutdown.
 - Cross-platform deployment on Windows, macOS, Linux, Android, iOS, and Web.
 
 ### Key Highlights
@@ -217,7 +282,7 @@ When the application has no local configuration, it opens the player initializat
 
 Native app builds start an embedded HTTP management server on `0.0.0.0:8765` and serve a management page from the device. Flutter Web does not support a `dart:io` server. Open **Settings → HTTP Management** in the app to find the player's LAN address and Bearer token; the token can be regenerated there. The hosted page stores the token only in the current browser.
 
-All management APIs require `Authorization: Bearer <token>` except `/` and `/health`. The API provides status/capabilities, player volume and an allowlist of `dcm.dat` settings, playlist switching/reload/insertion/restore, Catalogue/playlist/month-schedule authoring, material uploads, content validation/expired-calendar cleanup, CMS sync queueing, screenshots, app-log downloads, and device-restart requests.
+All management APIs require `Authorization: Bearer <token>` except `/`, `/health`, and `/preview*`. The API provides status/capabilities, player volume and an allowlist of `dcm.dat` settings, playlist switching/reload/insertion/restore, Catalogue/playlist/month-schedule authoring, material uploads, content validation/expired-calendar cleanup, CMS sync queueing, screenshots, app-log downloads, and device-restart requests. `GET /preview`, `/preview/<n>`, and `/preview/<n>/stream` serve desktop-capture MJPEG preview pages and streams without authentication (see "Screen Capture, RTMP Push, and MJPEG Preview").
 
 The hosted page includes JSON editors/examples for Catalogue, playlist, schedule, and settings operations. Uploads use `POST /api/content/upload?category=...&name=...` with raw file bytes; supported categories are `images`, `video`, `web`, `text`, `catalogues`, and `playlists`. Monthly schedules use `POST /api/schedules/month` with `month` in `YYYYMM` format. Catalogue layouts specify their screen size and rectangular zones, and each product must define one content zone per layout zone.
 
